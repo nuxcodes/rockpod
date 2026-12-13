@@ -56,23 +56,8 @@ typedef struct
 /* chunk handlers */
 static void read_chunk_ftyp(qtmovie_t *qtmovie, size_t chunk_len)
 {
-    size_t size_remaining = chunk_len - 8;
-
-    // filetype (supported ignore case values: m4a, m4b, mp42, 3gp6, qt, isom)  
-    char filetype[4];
-    stream_read(qtmovie->stream, 4, filetype);
-    size_remaining-=4;
-
-    /* minor_ver = */ stream_read_uint32(qtmovie->stream);
-    size_remaining-=4;
-
-    /* compatible brands */
-    while (size_remaining)
-    {
-        /* unused */
-        /*fourcc_t cbrand =*/ stream_read_uint32(qtmovie->stream);
-        size_remaining-=4;
-    }
+    /* file type, version and compatible brands are not used */
+    stream_skip(qtmovie->stream, chunk_len - 8);
 }
 
 static uint32_t mp4ff_read_mp4_descr_length(stream_t* stream)
@@ -216,13 +201,15 @@ static bool read_chunk_stsd(qtmovie_t *qtmovie, size_t chunk_len)
           }
 
           /* 12 = audio format atom, 8 = padding */
-          qtmovie->res->codecdata_len = entry_remaining + 12 + 8;
-          if (qtmovie->res->codecdata_len > MAX_CODECDATA_SIZE)
+          if (entry_size < 36 + 36 || entry_size > chunk_len)
           {
-              DEBUGF("codecdata too large (%d) in stsd\n", 
-                      (int)qtmovie->res->codecdata_len);
+              DEBUGF("strange alac entry size %d in stsd\n", (int)entry_size);
               return false;
           }
+
+          /* Other atoms can follow the 36 bytes of the decoder config */
+          uint32_t config_len = MIN(entry_remaining, MAX_CODECDATA_SIZE - 12 - 8);
+          qtmovie->res->codecdata_len = config_len + 12 + 8;
 
           memset(qtmovie->res->codecdata, 0, qtmovie->res->codecdata_len);
           /* audio format atom */
@@ -235,9 +222,9 @@ static bool read_chunk_stsd(qtmovie_t *qtmovie, size_t chunk_len)
 #endif
 
           stream_read(qtmovie->stream,
-                  entry_remaining,
+                  config_len,
                   ((char*)qtmovie->res->codecdata) + 12);
-          entry_remaining -= entry_remaining;
+          entry_remaining -= config_len;
           got_codec_data = true;
 
           if (entry_remaining)
@@ -313,6 +300,9 @@ static bool read_chunk_stts(qtmovie_t *qtmovie, size_t chunk_len)
 
     numentries = stream_read_uint32(qtmovie->stream);
     size_remaining -= 4;
+
+    if (numentries > size_remaining / 8)
+        return false;
 
     qtmovie->res->num_time_to_samples = numentries;
     qtmovie->res->time_to_sample = malloc(numentries * sizeof(*qtmovie->res->time_to_sample));
@@ -448,6 +438,9 @@ static bool read_chunk_stco(qtmovie_t *qtmovie, size_t chunk_len)
     numentries = stream_read_uint32(qtmovie->stream);
     size_remaining -= 4;
 
+    if (numentries == 0 || numentries > size_remaining / 4)
+        return false;
+
     uint8_t accuracy_divider = 1;
     uint32_t fit_numentries = numentries;
     while (true)
@@ -461,7 +454,7 @@ static bool read_chunk_stco(qtmovie_t *qtmovie, size_t chunk_len)
         else
         {
             // we failed to alloc memory for lookup table, so reduce seek accuracy and try again
-            fit_numentries = numentries / accuracy_divider;
+            fit_numentries = (numentries + accuracy_divider - 1) / accuracy_divider;
         }
     }
     DEBUGF("lookup_table numentries %d, fit_numentries %d\n", numentries, fit_numentries);
@@ -811,6 +804,7 @@ int qtmovie_read(stream_t *file, demux_res_t *demux_res)
     {
         size_t chunk_len;
         fourcc_t chunk_id;
+        bool large_size;
 
         chunk_len = stream_read_uint32(qtmovie.stream);
         if (stream_eof(qtmovie.stream))
@@ -821,12 +815,27 @@ int qtmovie_read(stream_t *file, demux_res_t *demux_res)
             return 1;
         }
 
-        if (chunk_len == 1)
-        {
-            //DEBUGF("need 64bit support\n");
-            return 0;
-        }
+        large_size = chunk_len == 1;
         chunk_id = stream_read_uint32(qtmovie.stream);
+
+        if (large_size)
+        {
+            /* 64 bit size, only useful if it fits into 32 bits */
+            if (stream_read_uint32(qtmovie.stream) != 0)
+                return 0;
+            chunk_len = stream_read_uint32(qtmovie.stream);
+            if (chunk_len < 16)
+                return 0;
+            chunk_len -= 8;
+        }
+        else if (chunk_len == 0)
+        {
+            /* extends to the end of the file */
+            chunk_len = qtmovie.stream->ci->filesize
+                        - stream_tell(qtmovie.stream) + 8;
+        }
+        else if (chunk_len < 8)
+            return 0;
 
         //DEBUGF("Found a chunk %c%c%c%c, length=%d\n",SPLITFOURCC(chunk_id),chunk_len);
         switch (chunk_id)

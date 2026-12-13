@@ -156,15 +156,24 @@ static unsigned int read_mp4_atom(int fd, uint32_t* size,
 
     if (*size == 1)
     {
-        /* FAT32 doesn't support files this big, so something seems to
-         * be wrong. (64-bit sizes should only be used when required.)
-         */
-        errno = EFBIG;
-        *type = 0;
-        return 0;
-    }
+        uint32_t size_high;
+        read_uint32be(fd, &size_high);
+        read_uint32be(fd, size);
 
-    if (*size > 0)
+        /* Some encoders use 64-bit sizes for small atoms, but FAT32 doesn't
+         * support files that really need them.
+         */
+        if (size_high != 0 || *size < 16)
+        {
+            errno = EFBIG;
+            *type = 0;
+            return 0;
+        }
+
+        size_left -= MIN(*size, size_left);
+        *size -= 16;
+    }
+    else if (*size > 0)
     {
         if (*size > size_left)
         {
@@ -565,6 +574,15 @@ static bool read_mp4_tags(int fd, struct mp3entry* id3,
                     read_mp4_tag_string(fd, size, &value_p, &length, &any);
                     id3->lead_trim = get_itunes_int32(value, 1);
                     id3->tail_trim = get_itunes_int32(value, 2);
+
+                    /* HE-AAC files can count in samples before upsampling */
+                    if (id3->needs_upsampling_correction &&
+                        2 * ((uint64_t) id3->lead_trim + id3->tail_trim +
+                             get_itunes_int32(value, 3)) <= id3->samples)
+                    {
+                        id3->lead_trim *= 2;
+                        id3->tail_trim *= 2;
+                    }
                     DEBUGF("AAC: lead_trim %d, tail_trim %d\n",
                         id3->lead_trim, id3->tail_trim);
                 }

@@ -7,14 +7,16 @@
 
 /* Always output samples shifted to 28 bits + sign*/
 #define ALAC_OUTPUT_DEPTH 29
-#define SCALE16 (ALAC_OUTPUT_DEPTH - 16)
-#define SCALE24 (ALAC_OUTPUT_DEPTH - 24)
 #define ALAC_MAX_CHANNELS 2
 #define ALAC_BLOCKSIZE 4096  /* Number of samples per channel per block */
+
+#define ALAC_ERR_DATA        -1 /* damaged frame */
+#define ALAC_ERR_UNSUPPORTED -2 /* e.g. more than 2 channels */
 
 typedef struct
 {
     unsigned char *input_buffer;
+    unsigned char *input_end;
     int input_buffer_bitaccumulator; /* used so we can do arbitary
                                         bit reads */
 
@@ -46,9 +48,10 @@ void create_alac(int samplesize, int numchannels, alac_file* alac)
 
 int alac_decode_frame(alac_file *alac,
                       unsigned char *inbuffer,
+                      size_t insize,
                       int32_t outputbuffer[ALAC_MAX_CHANNELS][ALAC_BLOCKSIZE],
                       void (*yield)(void)) ICODE_ATTR_ALAC;
-void alac_set_info(alac_file *alac, char *inputbuffer) ICODE_ATTR_ALAC;
+bool alac_set_info(alac_file *alac, char *inputbuffer) ICODE_ATTR_ALAC;
 
 #endif /* __ALAC__DECOMP_H */
 
