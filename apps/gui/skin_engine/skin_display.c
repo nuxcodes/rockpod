@@ -89,8 +89,16 @@ void skin_update(enum skinnable_screens skin, enum screen_type screen,
     if (cuesheet_update)
         skin_request_full_update(skin);
 
+    /* Rendering may yield, so keep the skin buffer in place meanwhile */
+    const int handle = gwps->data->buflib_handle;
+    if (handle > 0)
+        core_pin(handle);
+
     skin_render(gwps, skin_do_full_update(skin, screen) ?
                         SKIN_REFRESH_ALL : update_type);
+
+    if (handle > 0)
+        core_unpin(handle);
 }
 
 #ifdef AB_REPEAT_ENABLE

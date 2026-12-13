@@ -233,12 +233,15 @@ extern bool gui_synclist_keyclick_callback(int action, void* data);
 extern bool gui_synclist_do_button(struct gui_synclist * lists, int *action);
 #if !defined(PLUGIN)
 struct listitem_viewport_cfg;
+struct wps_data;
 
 bool skinlist_get_item(struct screen *display, struct gui_synclist *list, int x, int y, int *item);
 bool skinlist_draw(struct screen *display, struct gui_synclist *list);
 bool skinlist_is_selected_item(void);
 void skinlist_set_cfg(enum screen_type screen,
                       struct listitem_viewport_cfg *cfg);
+/* Drop any list config that lives in this skin, call before freeing it */
+void skinlist_skin_unloading(struct wps_data *data);
 const char* skinlist_get_item_text(int offset, bool wrap, char* buf, size_t buf_size);
 int skinlist_get_item_number(void);
 int skinlist_get_item_row(void);

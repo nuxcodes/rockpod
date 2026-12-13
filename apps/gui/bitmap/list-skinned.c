@@ -20,6 +20,7 @@
  ****************************************************************************/
 
 #include "config.h"
+#include <stddef.h>
 #include "system.h"
 #include "lcd.h"
 #include "font.h"
@@ -42,31 +43,62 @@
 #include "skin_engine/skin_display.h"
 #include "skin_engine/skin_albumart_color.h"
 #include "appevents.h"
+#include "core_alloc.h"
 
-static struct listitem_viewport_cfg *listcfg[NB_SCREENS] = {NULL};
+/* The config lives in a movable skin buffer, so keep its offset, not a pointer */
+static struct
+{
+    struct wps_data *data;
+    ptrdiff_t offset;
+} listcfg[NB_SCREENS];
 static struct gui_synclist *current_list;
 
 static int current_row;
 static int current_column;
 
+static struct listitem_viewport_cfg *get_listcfg(enum screen_type screen)
+{
+    char *buffer = NULL;
+    if (listcfg[screen].data)
+        buffer = get_skin_buffer(listcfg[screen].data);
+    if (!buffer)
+        return NULL;
+    return (struct listitem_viewport_cfg *)(buffer + listcfg[screen].offset);
+}
+
 void skinlist_set_cfg(enum screen_type screen,
                       struct listitem_viewport_cfg *cfg)
 {
-    if (listcfg[screen] != cfg)
+    struct listitem_viewport_cfg *old_cfg = get_listcfg(screen);
+    if (old_cfg != cfg)
     {
-        if (listcfg[screen])
-            screens[screen].scroll_stop_viewport(&listcfg[screen]->selected_item_vp.vp);
-        listcfg[screen] = cfg;
+        if (old_cfg)
+            screens[screen].scroll_stop_viewport(&old_cfg->selected_item_vp.vp);
+        listcfg[screen].data = cfg ? cfg->data : NULL;
+        listcfg[screen].offset =
+            cfg ? (char *)cfg - get_skin_buffer(cfg->data) : 0;
         current_list = NULL;
         current_column = -1;
         current_row = -1;
     }
 }
 
+void skinlist_skin_unloading(struct wps_data *data)
+{
+    FOR_NB_SCREENS(i)
+    {
+        if (listcfg[i].data == data)
+        {
+            skinlist_set_cfg(i, NULL);
+            listcfg[i].data = NULL; /* also if the buffer is already gone */
+        }
+    }
+}
+
 static bool skinlist_is_configured(enum screen_type screen,
                                     struct gui_synclist *list)
 {
-    return (listcfg[screen] != NULL) &&
+    return (get_listcfg(screen) != NULL) &&
             (!list || (list && list->selected_size == 1));
 }
 static int current_drawing_line;
@@ -134,14 +166,15 @@ int skinlist_get_line_count(enum screen_type screen, struct gui_synclist *list)
     struct viewport *parent = (list->parent[screen]);
     if (!skinlist_is_configured(screen, list))
         return -1;
-    if (listcfg[screen]->tile == true)
+    struct listitem_viewport_cfg *cfg = get_listcfg(screen);
+    if (cfg->tile == true)
     {
-        int rows = (parent->height / listcfg[screen]->height);
-        int cols = (parent->width / listcfg[screen]->width);
+        int rows = (parent->height / cfg->height);
+        int cols = (parent->width / cfg->width);
         return rows*cols;
     }
     else
-        return  (parent->height / listcfg[screen]->height);
+        return  (parent->height / cfg->height);
 }
 
 static int current_item;
@@ -174,10 +207,11 @@ bool skinlist_get_item(struct screen *display, struct gui_synclist *list, int x,
     if (!skinlist_is_configured(screen, list))
         return false;
 
-    int row = y / listcfg[screen]->height;
-    int column = x / listcfg[screen]->width;
+    struct listitem_viewport_cfg *cfg = get_listcfg(screen);
+    int row = y / cfg->height;
+    int column = x / cfg->width;
     struct viewport *parent = (list->parent[screen]);
-    int cols = (parent->width / listcfg[screen]->width);
+    int cols = (parent->width / cfg->width);
     *item = row * cols+ column;
     return true;
 }
@@ -197,12 +231,17 @@ bool skinlist_draw(struct screen *display, struct gui_synclist *list)
 #if defined(HAVE_ALBUMART) && defined(HAVE_LCD_COLOR)
     dynamic_colors_check_extraction(-1);
 #endif
+    struct listitem_viewport_cfg *cfg = get_listcfg(screen);
     wps.display = display;
-    wps.data = listcfg[screen]->data;
+    wps.data = cfg->data;
     display_lines = skinlist_get_line_count(screen, list);
-    label = (char *)SKINOFFSETTOPTR(get_skin_buffer(wps.data), listcfg[screen]->label);
+    label = (char *)SKINOFFSETTOPTR(get_skin_buffer(wps.data), cfg->label);
     if (!label)
         return false;
+
+    /* Rendering may yield, so keep the buffer in place meanwhile */
+    const int skin_handle = wps.data->buflib_handle;
+    core_pin(skin_handle);
 
     display->set_viewport(parent);
 #if defined(HAVE_ALBUMART) && defined(HAVE_LCD_COLOR)
@@ -227,7 +266,7 @@ bool skinlist_draw(struct screen *display, struct gui_synclist *list)
         current_drawing_line = list_start_item+cur_line;
         is_selected = list_start_item+cur_line == list->selected_item;
 
-        for (viewport = SKINOFFSETTOPTR(get_skin_buffer(wps.data), listcfg[screen]->data->tree);
+        for (viewport = SKINOFFSETTOPTR(get_skin_buffer(wps.data), cfg->data->tree);
              viewport;
              viewport = SKINOFFSETTOPTR(get_skin_buffer(wps.data), viewport->next))
         {
@@ -242,19 +281,19 @@ bool skinlist_draw(struct screen *display, struct gui_synclist *list)
                 continue;
             if (is_selected)
             {
-                memcpy(&listcfg[screen]->selected_item_vp, skin_viewport, sizeof(struct skin_viewport));
-                skin_viewport = &listcfg[screen]->selected_item_vp;
+                memcpy(&cfg->selected_item_vp, skin_viewport, sizeof(struct skin_viewport));
+                skin_viewport = &cfg->selected_item_vp;
             }
             original_x = skin_viewport->vp.x;
             original_y = skin_viewport->vp.y;
-            if (listcfg[screen]->tile)
+            if (cfg->tile)
             {
-                int cols = (parent->width / listcfg[screen]->width);
+                int cols = (parent->width / cfg->width);
                 current_column = (cur_line)%cols;
                 current_row = (cur_line)/cols;
 
-                skin_viewport->vp.x = parent->x + listcfg[screen]->width*current_column + original_x;
-                skin_viewport->vp.y = parent->y + listcfg[screen]->height*current_row + original_y;
+                skin_viewport->vp.x = parent->x + cfg->width*current_column + original_x;
+                skin_viewport->vp.y = parent->y + cfg->height*current_row + original_y;
             }
             else
             {
@@ -262,7 +301,7 @@ bool skinlist_draw(struct screen *display, struct gui_synclist *list)
                 current_row = cur_line;
                 skin_viewport->vp.x = parent->x + original_x;
                 skin_viewport->vp.y = parent->y + original_y +
-                                   (listcfg[screen]->height*cur_line);
+                                   (cfg->height*cur_line);
             }
             display->set_viewport(&skin_viewport->vp);
 #if defined(HAVE_ALBUMART) && defined(HAVE_LCD_COLOR)
@@ -300,6 +339,7 @@ bool skinlist_draw(struct screen *display, struct gui_synclist *list)
             }
         }
     }
+    core_unpin(skin_handle);
     current_column = -1;
     current_row = -1;
 #if defined(HAVE_ALBUMART) && defined(HAVE_LCD_COLOR)
