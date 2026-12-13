@@ -31,6 +31,7 @@
 #include "misc.h"
 #include "plugin.h"
 #include "viewport.h"
+#include "list.h"
 
 #include "skin_buffer.h"
 #include "skin_debug.h"
@@ -1938,6 +1939,7 @@ void skin_data_free_buflib_allocs(struct wps_data *wps_data)
         skin_buffer = get_skin_buffer(wps_data);
 
 #ifndef __PCTOOL__
+    skinlist_skin_unloading(wps_data);
     if (!skin_buffer)
         goto abort;
 
@@ -2721,7 +2723,8 @@ bool skin_data_load(enum screen_type screen, struct wps_data *wps_data,
     }
 #endif
 #ifndef __PCTOOL__
-    wps_data->buflib_handle = core_alloc(skin_buffer_usage());
+    static struct buflib_callbacks skin_ops = {buflib_move_callback, NULL, NULL};
+    wps_data->buflib_handle = core_alloc_ex(skin_buffer_usage(), &skin_ops);
     if (wps_data->buflib_handle > 0)
     {
         wps_data->wps_loaded = true;
