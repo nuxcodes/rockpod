@@ -37,6 +37,9 @@ static int32_t decoded6[MAX_BLOCKSIZE] IBSS_ATTR_FLAC_XXLARGE_IRAM;
 
 #define MAX_SUPPORTED_SEEKTABLE_SIZE 5000
 
+/* How far to search for a good frame after a damaged one */
+#define MAX_RESYNC_BYTES (1024*1024)
+
 /* Notes about seeking:
 
    The full seek table consists of:
@@ -139,7 +142,8 @@ static bool flac_init(FLACContext* fc, int first_frame_offset)
 
         if ((buf[0] & 0x7f) == 0)       /* 0 is the STREAMINFO block */
         {
-            if (ci->read_filebuf(buf, blocklength) < blocklength) return false;
+            if (blocklength < 34 || blocklength > sizeof(buf) ||
+                ci->read_filebuf(buf, blocklength) < blocklength) return false;
 
             fc->filesize = ci->filesize;
             fc->min_blocksize = (buf[0] << 8) | buf[1];
@@ -157,6 +161,10 @@ static bool flac_init(FLACContext* fc, int first_frame_offset)
                              | ((buf[12] & 0xf0) >> 4);
             fc->channels = ((buf[12]&0x0e)>>1) + 1;
             fc->bps = (((buf[12]&0x01) << 4) | ((buf[13]&0xf0)>>4) ) + 1;
+            fc->stream_bps = fc->bps;
+
+            if (fc->samplerate == 0)
+                return false;
 
             if (fc->channels > MAX_CHANNELS) {
                     LOGF("FLAC: Too many channels (%d > %d)\n",
@@ -210,8 +218,9 @@ static bool flac_init(FLACContext* fc, int first_frame_offset)
     }
 
    if (found_streaminfo) {
-       fc->bitrate = ((int64_t) (fc->filesize-fc->metadatalength) * 8)
-                     / fc->length;
+       if (fc->length > 0) /* unknown for streamed files */
+           fc->bitrate = ((int64_t) (fc->filesize-fc->metadatalength) * 8)
+                         / fc->length;
        return true;
    } else {
        return false;
@@ -282,6 +291,10 @@ static bool flac_seek(FLACContext* fc, uint32_t target_sample) {
     unsigned this_block_size = fc->blocksize;
     bool needs_seek = true, first_seek = true;
 
+    /* Seeking to the very end plays the last sample */
+    if(fc->totalsamples > 0 && target_sample >= fc->totalsamples)
+        target_sample = fc->totalsamples - 1;
+
     /* We are just guessing here. */
     if(fc->max_framesize > 0)
         approx_bytes_per_frame = (fc->max_framesize + fc->min_framesize)/2 + 1;
@@ -324,6 +337,7 @@ static bool flac_seek(FLACContext* fc, uint32_t target_sample) {
         /* Check if bounds are still ok. */
         if(lower_bound_sample >= upper_bound_sample ||
            lower_bound > upper_bound) {
+            ci->seek_buffer(orig_pos);
             return false;
         }
 
@@ -341,8 +355,10 @@ static bool flac_seek(FLACContext* fc, uint32_t target_sample) {
                 pos = (off_t)lower_bound;
         }
 
-        if(!ci->seek_buffer(pos))
+        if(!ci->seek_buffer(pos)) {
+            ci->seek_buffer(orig_pos);
             return false;
+        }
 
         bit_buffer = ci->request_buffer(&buff_size, MAX_FRAMESIZE+16);
         init_get_bits(&fc->gb, bit_buffer, buff_size*8);
@@ -428,6 +444,10 @@ static bool flac_seek_offset(FLACContext* fc, uint32_t offset) {
     unsigned unparseable_count;
     bool got_a_frame = false;
 
+    /* Don't search for frames in the metadata, e.g. in album art */
+    if(offset <= (uint32_t)fc->metadatalength)
+        return ci->seek_buffer(fc->metadatalength);
+
     if(!ci->seek_buffer(offset))
         return false;
 
@@ -446,6 +466,48 @@ static bool flac_seek_offset(FLACContext* fc, uint32_t offset) {
     }
 
     return true;
+}
+
+/* Find the next frame that can be decoded after a damaged one */
+static bool flac_resync(FLACContext* fc, uint32_t min_sample)
+{
+    size_t i, size;
+    size_t searched = 1;
+
+    ci->advance_buffer(1);
+
+    while(searched <= MAX_RESYNC_BYTES) {
+        uint8_t *buf = ci->request_buffer(&size, MAX_FRAMESIZE);
+
+        if(size < MIN_FRAME_SIZE)
+            return false;
+
+        for(i = 0; i < size - 1; i++) {
+            if(buf[i] == 0xff && (buf[i+1] & 0xfe) == 0xf8)
+                break;
+        }
+        searched += i;
+        if(searched > MAX_RESYNC_BYTES)
+            return false;
+
+        if(i > 0) {
+            ci->advance_buffer(i);
+            if(i == size - 1)
+                continue; /* nothing found */
+            buf = ci->request_buffer(&size, MAX_FRAMESIZE);
+        }
+
+        if(flac_decode_frame(fc, buf, size, ci->yield) >= 0 &&
+           fc->samplenumber >= min_sample &&
+           (fc->totalsamples == 0 || fc->samplenumber < fc->totalsamples))
+            return true;
+
+        ci->advance_buffer(1);
+        searched++;
+        ci->yield();
+    }
+
+    return false;
 }
 
 /* this is the codec entry point */
@@ -514,19 +576,28 @@ enum codec_status codec_run(void)
         /* Deal with any pending seek requests */
         if (action == CODEC_ACTION_SEEK_TIME) {
             if (flac_seek(&fc,(uint32_t)(((uint64_t)param
-                *ci->id3->frequency)/1000))) {
-                /* Refill the input buffer */
-                buf = ci->request_buffer(&bytesleft, MAX_FRAMESIZE);
-            }
+                *ci->id3->frequency)/1000)))
+                elapsedtime = param;
 
-            ci->set_elapsed(param);
+            /* A failed seek moves the buffer too */
+            buf = ci->request_buffer(&bytesleft, MAX_FRAMESIZE);
+
+            ci->set_elapsed(elapsedtime);
             ci->seek_complete();
+
+            samplesdone = 0;
+            if (!bytesleft)
+                break;
         }
 
         if((res=flac_decode_frame(&fc,buf,
                              bytesleft,ci->yield)) < 0) {
              LOGF("FLAC: Frame %d, error %d\n",frame,res);
-             return CODEC_ERROR;
+             if (!flac_resync(&fc, samplesdone)) {
+                 /* Nothing but e.g. tags behind the last frame is fine */
+                 return frame > 0 ? CODEC_OK : CODEC_ERROR;
+             }
+             fc.sample_skip = 0;
         }
         consumed=fc.gb.index/8;
         frame++;

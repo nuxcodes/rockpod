@@ -32,6 +32,9 @@ CODEC_HEADER
  * for each frame. */
 #define FAAD_BYTE_BUFFER_SIZE (2048-12)
 
+/* Give up after this many damaged frames in a row */
+#define FAAD_MAX_ERRORS 50
+
 /* this is the codec entry point */
 enum codec_status codec_main(enum codec_entry_call_reason reason)
 {
@@ -58,10 +61,13 @@ enum codec_status codec_run(void)
     stream_t input_stream;
     uint64_t sound_samples_done;
     uint32_t elapsed_time;
-    int file_offset;
+    uint32_t file_offset;
     int framelength;
     int lead_trim = 0;
     unsigned int frame_samples;
+    unsigned int good_frame_samples = 0;
+    uint32_t frame_bytes;
+    int errors = 0;
     uint32_t i;
     unsigned char* buffer;
     NeAACDecFrameInfo frame_info;
@@ -200,13 +206,19 @@ enum codec_status codec_run(void)
          */
         file_offset = m4a_check_sample_offset(&demux_res, i, &seek_idx);
 
-        if (file_offset > 0 && file_offset != ci->curpos)
-        {
-            ci->seek_buffer(file_offset);
-        }
+        if (file_offset && file_offset != (size_t)ci->curpos &&
+            !ci->seek_buffer(file_offset))
+            return CODEC_ERROR;
 
         /* Request the required number of bytes from the input buffer */
         buffer=ci->request_buffer(&n, FAAD_BYTE_BUFFER_SIZE);
+        if (n == 0)
+            break; /* truncated file */
+
+        frame_bytes = demux_res.sample_byte_sizes ?
+                      demux_res.sample_byte_sizes[i] : 0;
+        if (frame_bytes && frame_bytes < n)
+            n = frame_bytes;
 
         /* Decode one block - returned samples will be host-endian */
         ret = NeAACDecDecode(decoder, &frame_info, buffer, n);
@@ -215,14 +227,31 @@ enum codec_status codec_run(void)
         if (ret == NULL || frame_info.error > 0) {
             LOGF("FAAD: decode error '%s'\n", NeAACDecGetErrorMessage(frame_info.error));
 
+            if (frame_bytes)
+            {
+                /* The next frame can be found, so replace this one by silence */
+                if (++errors > FAAD_MAX_ERRORS)
+                    return CODEC_ERROR;
+
+                memset(decoder->time_out[0], 0,
+                       good_frame_samples * sizeof(decoder->time_out[0][0]));
+                memset(decoder->time_out[1], 0,
+                       good_frame_samples * sizeof(decoder->time_out[1][0]));
+                frame_info.samples = good_frame_samples * 2;
+            }
             // In files with gaps between chunks and reduced lookup_table we can't properly detect all gaps
             // in m4a_check_sample_offset.  So just ignore decode errors till next chunk present in lookup_table 
-            if (file_offset > 0)
+            else if (file_offset > 0)
                 return CODEC_ERROR;
+        }
+        else
+        {
+            errors = 0;
+            good_frame_samples = frame_info.samples >> 1;
         }
 
         /* Advance codec buffer (no need to call set_offset because of this) */
-        ci->advance_buffer(frame_info.bytesconsumed);
+        ci->advance_buffer(frame_bytes ? frame_bytes : frame_info.bytesconsumed);
 
         /* Output the audio */
         ci->yield();

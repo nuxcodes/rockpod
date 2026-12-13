@@ -27,7 +27,10 @@ CODEC_HEADER
 
 /* The maximum buffer size handled. This amount of bytes is buffered for each
  * frame. */
-#define ALAC_BYTE_BUFFER_SIZE 32768
+#define ALAC_BYTE_BUFFER_SIZE (ALAC_BLOCKSIZE * ALAC_MAX_CHANNELS * sizeof(int32_t) + 8)
+
+/* Give up after this many damaged frames in a row */
+#define ALAC_MAX_ERRORS 20
 
 static int32_t outputbuffer[ALAC_MAX_CHANNELS][ALAC_BLOCKSIZE] IBSS_ATTR;
 
@@ -65,6 +68,9 @@ enum codec_status codec_run(void)
     uint32_t resume_offset;
     unsigned int did_resume;
     uint32_t lookup_table_idx = 0;
+    uint32_t frame_bytes;
+    uint32_t file_offset;
+    int errors = 0;
 
     /* Clean and initialize decoder structures */
     memset(&demux_res , 0, sizeof(demux_res));
@@ -92,7 +98,10 @@ enum codec_status codec_run(void)
     }
 
     /* initialise the sound converter */
-    alac_set_info(&alac, demux_res.codecdata);
+    if (!alac_set_info(&alac, demux_res.codecdata)) {
+        LOGF("ALAC: Unsupported format\n");
+        return CODEC_ERROR;
+    }
 
     if (resume_time)
         did_resume = m4a_seek(&demux_res, &input_stream,
@@ -131,15 +140,41 @@ enum codec_status codec_run(void)
                 break;
         }
 
+        /* Chunks of other tracks, e.g. chapters, can be in between */
+        file_offset = m4a_check_sample_offset(&demux_res, i, &lookup_table_idx);
+        if (file_offset && file_offset != (size_t)ci->curpos &&
+            !ci->seek_buffer(file_offset))
+            return CODEC_ERROR;
+
         /* Request the required number of bytes from the input buffer */
         buffer=ci->request_buffer(&n, ALAC_BYTE_BUFFER_SIZE);
+        if (n == 0)
+            break; /* truncated file */
+
+        frame_bytes = demux_res.sample_byte_sizes ?
+                      demux_res.sample_byte_sizes[i] : 0;
 
         /* Decode one block - returned samples will be host-endian */
-        samplesdecoded=alac_decode_frame(&alac, buffer, outputbuffer, ci->yield);
+        samplesdecoded=alac_decode_frame(&alac, buffer,
+                                         frame_bytes ? MIN(n, frame_bytes) : n,
+                                         outputbuffer, ci->yield);
         ci->yield();
 
-        /* Advance codec buffer by amount of consumed bytes */
-        ci->advance_buffer(alac.bytes_consumed);
+        if (samplesdecoded < 0) {
+            /* Replace a damaged frame by silence if the next one can be found */
+            if (samplesdecoded == ALAC_ERR_UNSUPPORTED && i == 0)
+                return CODEC_ERROR;
+            if (!frame_bytes || ++errors > ALAC_MAX_ERRORS)
+                return CODEC_ERROR;
+            samplesdecoded = alac.setinfo_max_samples_per_frame;
+            memset(outputbuffer, 0, sizeof(outputbuffer));
+        }
+        else
+            errors = 0;
+
+        /* Advance codec buffer to the next frame */
+        ci->advance_buffer(frame_bytes ? frame_bytes
+                                       : (uint32_t)alac.bytes_consumed);
 
         /* Output the audio */
         ci->pcmbuf_insert(outputbuffer[0], outputbuffer[1], samplesdecoded);

@@ -103,13 +103,14 @@ static int64_t get_utf8(GetBitContext *gb)
     int ones=0, bytes;
     
     while(get_bits1(gb))
-        ones++;
+        if (++ones > 7)
+            return -1;
 
     if     (ones==0) bytes=0;
     else if(ones==1) return -1;
     else             bytes= ones - 1;
     
-    val= get_bits(gb, 7-ones);
+    val= ones < 7 ? get_bits(gb, 7-ones) : 0;
     while(bytes--){
         const int tmp = get_bits(gb, 8);
         
@@ -372,8 +373,11 @@ static inline int decode_subframe(FLACContext *s, int channel, int32_t* decoded)
     {
         wasted = 1;
         while (!get_bits1(&s->gb))
-            wasted++;
+            if (++wasted >= bps)
+                return -9;
         bps -= wasted;
+        if (bps <= 0)
+            return -9;
         //fprintf(stderr,"%d wasted bits\n", wasted);
     }
 
@@ -445,10 +449,15 @@ static int decode_frame(FLACContext *s,
 
     sample_size_code = get_bits(gb, 3);
     if(sample_size_code == 0)
-        bps= s->bps;
+        bps= s->stream_bps;
     else if((sample_size_code != 3) && (sample_size_code != 7))
         bps = sample_size_table[sample_size_code];
     else 
+    {
+        return -14;
+    }
+
+    if (bps != s->stream_bps)
     {
         return -14;
     }
@@ -459,7 +468,10 @@ static int decode_frame(FLACContext *s,
     }
 
     /* Get the samplenumber of the first sample in this block */
-    s->samplenumber=get_utf8(gb);
+    int64_t number = get_utf8(gb);
+    if (number < 0)
+        return -19;
+    s->samplenumber = number;
 
     /* samplenumber actually contains the frame number for streams
        with a constant block size - so we multiply by blocksize to
@@ -484,7 +496,7 @@ static int decode_frame(FLACContext *s,
     else 
         blocksize = blocksize_table[blocksize_code];
 
-    if(blocksize > s->max_blocksize){
+    if(blocksize <= 0 || blocksize > s->max_blocksize){
         return -16;
     }
 
@@ -639,7 +651,7 @@ int flac_decode_frame(FLACContext *s,
        this amount corresponds to the smallest valid FLAC frame possible.
        FF F8 69 02 00 00 9A 00 00 34 46 */
     if (buf_size < MIN_FRAME_SIZE)
-        return buf_size;
+        return -42;
 
     init_get_bits(&s->gb, buf, buf_size*8);
 

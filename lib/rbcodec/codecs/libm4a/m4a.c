@@ -113,13 +113,13 @@ void stream_create(stream_t *stream,struct codec_api* ci)
 }
 
 /* Check if there is a dedicated byte position contained for the given frame.
- * Return this byte position in case of success or return -1. This allows to
+ * Return this byte position in case of success or return 0. This allows to
  * skip empty samples.
  * During standard playback the search result (index i) will always increase.
  * Therefor we save this index and let the caller set this value again as start
  * index when calling m4a_check_sample_offset() for the next frame. This
  * reduces the overall loop count significantly. */
-int m4a_check_sample_offset(demux_res_t *demux_res, uint32_t frame, uint32_t *start)
+uint32_t m4a_check_sample_offset(demux_res_t *demux_res, uint32_t frame, uint32_t *start)
 {
     uint32_t i = *start;
     for (;i < demux_res->num_lookup_table; ++i)
@@ -134,7 +134,7 @@ int m4a_check_sample_offset(demux_res_t *demux_res, uint32_t frame, uint32_t *st
         }
     }
     *start = i;
-    return -1;
+    return 0;
 }
 
 /* Seek to desired sound sample location. Return 1 on success (and modify
@@ -153,7 +153,8 @@ unsigned int m4a_seek(demux_res_t* demux_res, stream_t* stream,
     uint32_t *tsz_tab = demux_res->sample_byte_sizes;
 
     /* First check we have the required metadata - we should always have it. */
-    if (!demux_res->num_time_to_samples || !demux_res->num_sample_byte_sizes)
+    if (!demux_res->num_time_to_samples || !demux_res->num_sample_byte_sizes ||
+        !demux_res->num_lookup_table)
     {
         return 0;
     }
@@ -282,6 +283,9 @@ unsigned int m4a_seek_raw(demux_res_t* demux_res, stream_t* stream,
     uint32_t tmp_dur;
     uint32_t tmp_cnt;
     uint32_t new_pos;
+
+    if (!demux_res->num_lookup_table)
+        return 0;
 
     /* We know the desired byte offset, search for the chunk right before.
      * Return the associated sample to this chunk as chunk_sample. */

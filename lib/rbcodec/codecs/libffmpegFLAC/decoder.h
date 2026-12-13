@@ -27,6 +27,7 @@ typedef struct FLACContext {
     int samplerate, channels;
     int blocksize/*, last_blocksize*/;
     int bps;
+    int stream_bps;   /* from STREAMINFO, every frame has to match it */
     unsigned long samplenumber;
     unsigned long totalsamples;
     enum decorrelation_type ch_mode;

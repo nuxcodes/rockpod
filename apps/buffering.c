@@ -65,7 +65,13 @@
 #define LOGFQUEUE_SYS_TIMEOUT(...)
 #endif
 
+/* Largest chunk that is always contiguous for bufgetdata(), has to hold a
+ * whole compressed frame (24 bit FLAC with 8192 samples needs up to 48 KB) */
+#if MEMORYSIZE >= 32
+#define GUARD_BUFSIZE   (64*1024)
+#else
 #define GUARD_BUFSIZE   (32*1024)
+#endif
 
 /* amount of data to read in one read() call */
 #define BUFFERING_DEFAULT_FILECHUNK      (1024*32)
