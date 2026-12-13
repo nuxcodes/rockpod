@@ -333,7 +333,7 @@ static const unsigned char pf_dither_table[16] =
 #define CACHE_VERSION 5
 #define CONFIG_VERSION 1
 #define CONFIG_FILE "pictureflow.cfg"
-#define INDEX_HDR "PFID"
+#define INDEX_HDR "PFI2"
 
 /** structs we use */
 struct pf_config_t
@@ -639,13 +639,27 @@ void reset_track_list(void);
 static bool thread_is_running;
 static bool wants_to_quit;
 
+static void pf_cpu_boost(bool boost)
+{
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    static bool boosted;
+
+    if (boosted != boost) {
+        rb->cpu_boost(boost);
+        boosted = boost;
+    }
+#else
+    (void)boost;
+#endif
+}
+
 /*
     Prevent picture loading thread from allocating
     buflib memory while the main thread may be
     performing buffer-shifting operations.
 */
 static struct mutex buf_ctx_mutex;
-static bool buf_ctx_locked;
+static bool tracks_locked; /* track list holds buf_ctx_mutex */
 
 static int cover_animation_keyframe;
 static int extra_fade;
@@ -689,6 +703,7 @@ static int old_playlist = -1;
 /** code */
 static bool free_slide_prio(int prio);
 bool load_new_slide(void);
+static void free_borrowed_tracks(void);
 int load_surface(int);
 static void draw_progressbar(int step, int count, char *msg);
 static void draw_splashscreen(unsigned char * buf_tmp, size_t buf_tmp_size);
@@ -697,13 +712,11 @@ static void free_all_slide_prio(int prio);
 static inline void buf_ctx_lock(void)
 {
     rb->mutex_lock(&buf_ctx_mutex);
-    buf_ctx_locked = true;
 }
 
 static inline void buf_ctx_unlock(void)
 {
     rb->mutex_unlock(&buf_ctx_mutex);
-    buf_ctx_locked = false;
 }
 
 static bool check_database(void)
@@ -1196,9 +1209,33 @@ static int compare_albums (const void *a_v, const void *b_v)
 
 static int compare_album_artists (const void *a_v, const void *b_v)
 {
-    uint32_t a = ((struct album_data *)a_v)->artist_idx;
-    uint32_t b = ((struct album_data *)b_v)->artist_idx;
-    return (int)(a - b);
+    const struct album_data *a = a_v, *b = b_v;
+    if (a->artist_idx != b->artist_idx)
+        return a->artist_idx - b->artist_idx;
+    return (a->seek > b->seek) - (a->seek < b->seek);
+}
+
+static int compare_artist_seek(const void *av, const void *bv)
+{
+    const struct artist_data *a = av, *b = bv;
+    return (a->seek > b->seek) - (a->seek < b->seek);
+}
+
+static int artist_name_offset(long seek)
+{
+    int lo = 0, hi = pf_idx.artist_ct;
+    while (lo < hi)
+    {
+        int mid = lo + (hi - lo) / 2;
+        const struct artist_data *artist = &pf_idx.artist_index[mid];
+        if (artist->seek == seek)
+            return artist->name_idx;
+        if (artist->seek < seek)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return -1;
 }
 
 static void write_album_index(int idx, int name_idx,
@@ -1243,7 +1280,7 @@ static int get_tcs_search_res(int type, struct tagcache_search *tcs,
     int ret = SUCCESS;
     unsigned int l, name_idx = 0;
     void (*writefn)(struct tagcache_search *, int, unsigned int);
-    int data_size;
+    size_t data_size;
     if (type == ePFS_ARTIST)
     {
         writefn = &write_artist_entry;
@@ -1263,11 +1300,9 @@ static int get_tcs_search_res(int type, struct tagcache_search *tcs,
             break;
         }
 
-        *bufsz -= data_size;
-
         l = tcs->result_len;
-
-        if ( l > *bufsz )
+        if (*bufsz < data_size || l > *bufsz - data_size ||
+            (type == ePFS_ARTIST ? pf_idx.artist_ct : pf_idx.album_ct) == UINT16_MAX)
         {
             /* not enough memory */
             ret = ERROR_BUFFER_FULL;
@@ -1276,21 +1311,20 @@ static int get_tcs_search_res(int type, struct tagcache_search *tcs,
 
         rb->strcpy(*buf, tcs->result);
 
-        *bufsz -= l;
+        *bufsz -= data_size + l;
         *buf = l + (char *)*buf;
 
         writefn(tcs, name_idx, l);
 
         name_idx += l;
     }
-    rb->tagcache_search_finish(tcs);
     return ret;
 }
 
 #define STR_STEP_INDEXING_UNTAGGED "1/5 Find " UNTAGGED
 #define STR_STEP_ASSIGNING_ALBUMS "2/5 Find Albums"
-#define STR_STEP_ASSIGNING_ALBUM_YEAR "3/5 Check Album Year"
-#define STR_STEP_REMOVING_DUPLICATES "4/5 Remove Duplicates"
+#define STR_STEP_ASSIGNING_ALBUM_YEAR "4/5 Check Album Year"
+#define STR_STEP_REMOVING_DUPLICATES "3/5 Remove Duplicates"
 #define STR_STEP_PREPARING_ARTWORK "5/5 Prepare Artwork"
 
 /*adds <untagged> albums/artist to existing album index */
@@ -1300,11 +1334,9 @@ static int create_album_untagged(struct tagcache_search *tcs,
     static char tcs_buf[TAGCACHE_BUFSZ];
     const long tcs_bufsz = sizeof(tcs_buf);
     int ret = SUCCESS;
-    int album_count = pf_idx.album_ct; /* store existing count */
-    int total_count = pf_idx.album_ct + pf_idx.artist_ct * 2;
-    long seek;
-    int last, final, retry;
-    int i, j;
+    if (pf_idx.album_untagged_seek < 0)
+        return SUCCESS;
+    int total_count = pf_idx.album_ct + pf_idx.artist_ct;
     draw_splashscreen(*buf, *bufsz);
     draw_progressbar(0, total_count, STR_STEP_INDEXING_UNTAGGED);
 
@@ -1321,11 +1353,11 @@ static int create_album_untagged(struct tagcache_search *tcs,
                 return ERROR_USER_ABORT;
             }
 
-            if (tcs->result_seek ==
-                pf_idx.album_index[-(pf_idx.album_ct - 1)].artist_seek)
+            int idx = artist_name_offset(tcs->result_seek);
+            if (idx < 0)
                 continue;
 
-            if (sizeof(struct album_data) > *bufsz)
+            if (sizeof(struct album_data) > *bufsz || pf_idx.album_ct == UINT16_MAX)
             {
                 /* not enough memory */
                 ret = ERROR_BUFFER_FULL;
@@ -1334,51 +1366,11 @@ static int create_album_untagged(struct tagcache_search *tcs,
 
             *bufsz -= sizeof(struct album_data);
             write_album_index(-pf_idx.album_ct, pf_idx.album_untagged_idx,
-                               pf_idx.album_untagged_seek, -1, tcs->result_seek);
+                               pf_idx.album_untagged_seek, idx, tcs->result_seek);
 
             pf_idx.album_ct++;
         }
         rb->tagcache_search_finish(tcs);
-
-        if (ret == SUCCESS) {
-            draw_splashscreen(*buf, *bufsz);
-            draw_progressbar(0, pf_idx.album_ct, STR_STEP_INDEXING_UNTAGGED);
-
-            last = 0;
-            final = pf_idx.artist_ct;
-            retry = 0;
-
-            /* map the artist_seek position to the artist name index */
-            for (j = album_count; j < pf_idx.album_ct; j++)
-            {
-                if (progress_cancel(j, pf_idx.album_ct, STR_STEP_INDEXING_UNTAGGED))
-                    return ERROR_USER_ABORT;
-
-                seek = pf_idx.album_index[-j].artist_seek;
-
-    retry_artist_lookup:
-                retry++;
-                for (i = last; i < final; i++)
-                {
-                    if (seek == pf_idx.artist_index[i].seek)
-                    {
-                        int idx = pf_idx.artist_index[i].name_idx;
-                        pf_idx.album_index[-j].artist_idx = idx;
-                        last = i; /* last match, start here next loop */
-                        final = pf_idx.artist_ct;
-                        retry = 0;
-                        break;
-                    }
-                }
-                if (retry > 0 && retry < 2)
-                {
-                    /* no match start back at beginning */
-                    final = last;
-                    last = 0;
-                    goto retry_artist_lookup;
-                }
-            }
-        }
     }
 
     return ret;
@@ -1388,10 +1380,11 @@ static int create_album_untagged(struct tagcache_search *tcs,
 static int build_artist_index(struct tagcache_search *tcs,
                                  void **buf, size_t *bufsz)
 {
-    int i, res = SUCCESS;
-    struct artist_data* tmp_artist;
+    int res = SUCCESS;
 
     /* artist index starts at end of buf it will be rearranged when finalized */
+    if (*bufsz < sizeof(struct artist_data))
+        return ERROR_BUFFER_FULL;
     pf_idx.artist_index = ((struct artist_data *)(*bufsz + (char *) *buf)) - 1;
     pf_idx.artist_ct = 0;
     pf_idx.artist_len = 0;
@@ -1405,24 +1398,17 @@ static int build_artist_index(struct tagcache_search *tcs,
         return res;
 
     /* finalize the artist index */
+    if (!pf_idx.artist_ct)
+        return ERROR_NO_ALBUMS;
     ALIGN_BUFFER(*buf, *bufsz, alignof(struct artist_data));
-    tmp_artist = (struct artist_data*)*buf;
-    for (i = pf_idx.artist_ct - 1; i >= 0; i--)
-        tmp_artist[i] = pf_idx.artist_index[-i];
-
-    pf_idx.artist_index = tmp_artist;
+    pf_idx.artist_index = rb->memmove(*buf, pf_idx.artist_index - (pf_idx.artist_ct - 1),
+                                     pf_idx.artist_ct * sizeof(struct artist_data));
+    rb->qsort(pf_idx.artist_index, pf_idx.artist_ct, sizeof(struct artist_data),
+              compare_artist_seek);
     /* move buf ptr to end of artist_index */
     *buf = pf_idx.artist_index + pf_idx.artist_ct;
 
-    if (res == SUCCESS)
-    {
-        if (pf_idx.artist_ct > 0)
-            res = pf_idx.artist_ct;
-        else
-            res = ERROR_NO_ALBUMS;
-    }
-
-    return res;
+    return pf_idx.artist_ct;
 }
 
 static int assign_album_year(void)
@@ -1473,9 +1459,7 @@ static int create_album_index(void)
     void *buf = pf_idx.buf;
     size_t buf_size = pf_idx.buf_sz;
 
-    struct album_data* tmp_album;
-
-    int i, j, last, final, retry, res;
+    int i, j, res;
 
     draw_splashscreen(buf, buf_size);
     ALIGN_BUFFER(buf, buf_size, sizeof(long));
@@ -1492,6 +1476,8 @@ static int create_album_index(void)
     pf_idx.album_untagged_seek = -1;
 
     /* album_index starts at end of buf it will be rearranged when finalized */
+    if (buf_size < sizeof(struct album_data))
+        return ERROR_BUFFER_FULL;
     pf_idx.album_index = ((struct album_data *)(buf_size + (char *)buf)) - 1;
     /* album_names starts at the beginning of buf */
     pf_idx.album_names = buf;
@@ -1510,11 +1496,10 @@ static int create_album_index(void)
 
     /* finalize the album index */
     ALIGN_BUFFER(buf, buf_size, alignof(struct album_data));
-    tmp_album = (struct album_data*)buf;
-    for (i = pf_idx.album_ct - 1; i >= 0; i--)
-        tmp_album[i] = pf_idx.album_index[-i];
-
-    pf_idx.album_index = tmp_album;
+    if (!pf_idx.album_ct)
+        return ERROR_NO_ALBUMS;
+    pf_idx.album_index = rb->memmove(buf, pf_idx.album_index - (pf_idx.album_ct - 1),
+                                    pf_idx.album_ct * sizeof(struct album_data));
     /* move buf ptr to end of album_index */
     buf = pf_idx.album_index + pf_idx.album_ct;
 
@@ -1534,44 +1519,15 @@ static int create_album_index(void)
         rb->tagcache_search(&tcs, tag_albumartist);
         rb->tagcache_search_add_filter(&tcs, tag_album, pf_idx.album_index[j].seek);
 
-        last = 0;
-        final = pf_idx.artist_ct;
-        retry = 0;
         if (rb->tagcache_get_next(&tcs, tcs_buf, tcs_bufsz))
         {
-
-retry_artist_lookup:
-            retry++;
-            for (i = last; i < final; i++)
-            {
-                if (tcs.result_seek == pf_idx.artist_index[i].seek)
-                {
-                    int idx = pf_idx.artist_index[i].name_idx;
-                    pf_idx.album_index[j].artist_idx = idx;
-                    pf_idx.album_index[j].artist_seek = tcs.result_seek;
-                    last = i; /* last match, start here next loop */
-                    final = pf_idx.artist_ct;
-                    retry = 0;
-                    break;
-                }
-            }
-            if (retry > 0 && retry < 2)
-            {
-                /* no match start back at beginning */
-                final = last;
-                last = 0;
-                goto retry_artist_lookup;
-            }
+            pf_idx.album_index[j].artist_idx = artist_name_offset(tcs.result_seek);
+            pf_idx.album_index[j].artist_seek = tcs.result_seek;
         }
         rb->tagcache_search_finish(&tcs);
     }
 
     draw_splashscreen(buf, buf_size);
-
-    res = assign_album_year();
-
-    if (res < SUCCESS)
-        return res;
 
     /* sort list order to find duplicates */
     rb->qsort(pf_idx.album_index, pf_idx.album_ct,
@@ -1579,42 +1535,25 @@ retry_artist_lookup:
 
     draw_splashscreen(buf, buf_size);
     draw_progressbar(0, pf_idx.album_ct, STR_STEP_REMOVING_DUPLICATES);
-    /* mark duplicate albums for deletion */
-    for (i = 0; i < pf_idx.album_ct - 1; i++) /* -1 don't check last entry */
+    int kept = 0;
+    for (i = 0; i < pf_idx.album_ct; i++)
     {
-        /* Prevent idle poweroff */
-        rb->reset_poweroff_timer();
-
         if (progress_cancel(i, pf_idx.album_ct, STR_STEP_REMOVING_DUPLICATES))
             return ERROR_USER_ABORT;
-
-        int idxi = pf_idx.album_index[i].artist_idx;
-        int seeki = pf_idx.album_index[i].seek;
-
-        for (j = i + 1; j < pf_idx.album_ct; j++)
-        {
-            if (idxi > 0 &&
-            idxi == pf_idx.album_index[j].artist_idx &&
-            seeki == pf_idx.album_index[j].seek)
-            {
-                pf_idx.album_index[j].artist_idx = -1;
-            }
-            else
-            {
-                i = j - 1;
-                break;
-            }
-        }
+        struct album_data *album = &pf_idx.album_index[i];
+        if (album->artist_idx < 0 ||
+            (kept && !compare_album_artists(&pf_idx.album_index[kept - 1], album)))
+            continue;
+        pf_idx.album_index[kept++] = *album;
     }
-
-    /* now fix the album list order */
-    rb->qsort(pf_idx.album_index, pf_idx.album_ct,
-              sizeof(struct album_data), compare_album_artists);
-
-    /* remove any extra untagged albums
-     * extra space is orphaned till restart */
-    pf_idx.album_index += pf_idx.album_untagged_idx + 1;
-    pf_idx.album_ct -= pf_idx.album_untagged_idx + 1;
+    if (!kept)
+        return ERROR_NO_ALBUMS;
+    buf_size += (pf_idx.album_ct - kept) * sizeof(struct album_data);
+    pf_idx.album_ct = kept;
+    buf = pf_idx.album_index + kept;
+    res = assign_album_year();
+    if (res < SUCCESS)
+        return res;
 
     pf_idx.buf = buf;
     pf_idx.buf_sz = buf_size;
@@ -1630,129 +1569,82 @@ retry_artist_lookup:
  next time PictureFlow is launched*/
 
 static int save_album_index(void){
-    int fd = rb->creat(ALBUM_INDEX,0666);
+    int fd = rb->creat(ALBUM_INDEX ".tmp", 0666);
+    if (fd < 0)
+        return -1;
 
-    struct pf_index_t data;
-    memcpy(&data, &pf_idx, sizeof(struct pf_index_t));
-
-    if(fd >= 0)
-    {
-        rb->memcpy(&data.header, INDEX_HDR, sizeof(pf_idx.header));
-
-        rb->write(fd, &data, sizeof(struct pf_index_t));
-
-        rb->write(fd, data.artist_names, data.artist_len);
-        rb->write(fd, data.album_names, data.album_len);
-
-        rb->write(fd, data.album_index, data.album_ct * sizeof(struct album_data));
-
-        rb->close(fd);
+    struct pf_index_t data = pf_idx;
+    rb->memcpy(&data.header, INDEX_HDR, sizeof(data.header));
+    size_t bytes = data.album_ct * sizeof(struct album_data);
+    bool ok = rb->write(fd, &data, sizeof(data)) == (ssize_t)sizeof(data) &&
+              rb->write(fd, data.artist_names, data.artist_len) == (ssize_t)data.artist_len &&
+              rb->write(fd, data.album_names, data.album_len) == (ssize_t)data.album_len &&
+              rb->write(fd, data.album_index, bytes) == (ssize_t)bytes;
+    if (rb->close(fd) == 0 && ok && rb->rename(ALBUM_INDEX ".tmp", ALBUM_INDEX) == 0)
         return 0;
-    }
+
+    rb->remove(ALBUM_INDEX ".tmp");
     return -1;
 }
 
 /* reads data from save file to buffer */
-static inline int read2buf(int fildes, void *buf, size_t nbyte){
-    int read;
-    read = rb->read(fildes, buf, nbyte);
-    if (read < (int)nbyte)
-        return 0;
-
-    return read;
+static bool read2buf(int fd, void *buf, size_t size)
+{
+    return rb->read(fd, buf, size) == (ssize_t)size;
 }
 
 /*Loads the album_index information stored in the hard drive*/
-static int load_album_index(void){
+static int load_album_index(void)
+{
+    int fd = rb->open(ALBUM_INDEX, O_RDONLY);
+    if (fd < 0)
+        return -1;
 
-    int i, fr = rb->open(ALBUM_INDEX, O_RDONLY);
     struct pf_index_t data;
+    void *buf = pf_idx.buf;
+    size_t left = pf_idx.buf_sz;
 
-    void *bufstart = pf_idx.buf;
-    unsigned int bufstart_sz = pf_idx.buf_sz;
+    if (!read2buf(fd, &data, sizeof(data)) ||
+        rb->memcmp(&data.header, INDEX_HDR, sizeof(data.header)) ||
+        !data.album_ct || !data.artist_len || !data.album_len ||
+        data.artist_len > left || data.album_len > left - data.artist_len)
+        goto failure;
 
-    void* buf = pf_idx.buf;
-    size_t buf_size = pf_idx.buf_sz;
+    data.artist_names = buf;
+    data.album_names = data.artist_names + data.artist_len;
+    size_t names = data.artist_len + data.album_len;
+    if (!read2buf(fd, buf, names) || data.artist_names[data.artist_len - 1] ||
+        data.album_names[data.album_len - 1])
+        goto failure;
+    buf = (char *)buf + names;
+    left -= names;
 
-    unsigned int name_sz, album_idx_sz;
-    int album_idx, artist_idx;
+    /* index of album names */
+    ALIGN_BUFFER(buf, left, alignof(struct album_data));
+    size_t bytes = data.album_ct * sizeof(struct album_data);
+    if (bytes > left || !read2buf(fd, buf, bytes))
+        goto failure;
+    data.album_index = buf;
 
-    if (fr >= 0){
-        const unsigned long filesize = rb->filesize(fr);
-        if (filesize > sizeof(data))
-        {
-            if (rb->read(fr, &data, sizeof(data)) == sizeof(data) &&
-                rb->memcmp(&(data.header), INDEX_HDR, sizeof(data.header)) == 0)
-            {
-                name_sz = data.artist_len + data.album_len;
-                album_idx_sz = data.album_ct * sizeof(struct album_data);
-
-                if (name_sz + album_idx_sz > bufstart_sz)
-                    goto failure;
-
-                //rb->lseek(fr, sizeof(data) + 1, SEEK_SET);
-                /* artist names */
-                if (read2buf(fr, buf, data.artist_len) == 0)
-                    goto failure;
-
-                data.artist_names = buf;
-                buf = (char *)buf + data.artist_len;
-                buf_size -= data.artist_len;
-
-                /* album names */
-                if (read2buf(fr, buf, data.album_len) == 0)
-                    goto failure;
-
-                data.album_names = buf;
-                buf = (char *)buf + data.album_len;
-                buf_size -= data.album_len;
-
-                /* index of album names */
-                ALIGN_BUFFER(buf, buf_size, alignof(struct album_data));
-                if (read2buf(fr, buf, album_idx_sz) == 0)
-                    goto failure;
-
-                data.album_index = buf;
-                buf = (char *)buf + album_idx_sz;
-                buf_size -= album_idx_sz;
-
-                rb->close(fr);
-
-                /* sanity check loaded data */
-                for (i = 0; i < data.album_ct; i++)
-                {
-                    album_idx = data.album_index[i].name_idx;
-                    artist_idx = data.album_index[i].artist_idx;
-                    if (album_idx >= (int) data.album_len ||
-                        artist_idx >= (int) data.artist_len)
-                    {
-                        goto failure;
-                    }
-                }
-
-                memcpy(&pf_idx, &data, sizeof(struct pf_index_t));
-                pf_idx.buf = buf;
-                pf_idx.buf_sz = buf_size;
-
-                rb->qsort(pf_idx.album_index, pf_idx.album_ct,
-                          sizeof(struct album_data), compare_albums);
-
-                return 0;
-            }
-        }
+    /* sanity check loaded data */
+    for (int i = 0; i < data.album_ct; i++)
+    {
+        if ((size_t)data.album_index[i].name_idx >= data.album_len ||
+            (size_t)data.album_index[i].artist_idx >= data.artist_len)
+            goto failure;
     }
+    rb->close(fd);
+    data.buf = (char *)buf + bytes;
+    data.buf_sz = left - bytes;
+    data.artist_index = NULL;
+    pf_idx = data;
+    rb->qsort(pf_idx.album_index, pf_idx.album_ct,
+              sizeof(struct album_data), compare_albums);
+    return 0;
 
 failure:
-    rb->splash(HZ/2, "Failed to load index");
-    if (fr >= 0)
-        rb->close(fr);
-
-    pf_idx.buf = bufstart;
-    pf_idx.buf_sz = bufstart_sz;
-    pf_idx.artist_ct = 0;
-    pf_idx.album_ct = 0;
+    rb->close(fd);
     return -1;
-
 }
 
 /**
@@ -2042,9 +1934,15 @@ static void create_track_index(const int slide_index)
 {
     char tcs_buf[TAGCACHE_BUFSZ];
     const long tcs_bufsz = sizeof(tcs_buf);
-    buf_ctx_lock();
     if ( slide_index == pf_tracks.cur_idx )
         return;
+
+    free_borrowed_tracks();
+    buf_ctx_lock();
+    tracks_locked = true;
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(true);
+#endif
 
     if (!rb->tagcache_search(&tcs, tag_title))
         goto fail;
@@ -2104,23 +2002,32 @@ static void create_track_index(const int slide_index)
               sizeof(struct track_data), compare_tracks);
 
     pf_tracks.cur_idx = slide_index;
-    return;
+    goto done;
 fail:
     rb->tagcache_search_finish(&tcs);
     pf_tracks.count = 0;
+done:
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(false);
+#endif
     return;
 }
 
 /**
   Re-grow the buflib buffer by returning space borrowed
-  for track list
+  for track list. Does nothing if no track list is held.
 */
-static inline void free_borrowed_tracks(void)
+static void free_borrowed_tracks(void)
 {
-    rb->buflib_buffer_in(&buf_ctx, pf_tracks.borrowed);
+    if (!tracks_locked)
+        return;
+
+    if (pf_tracks.borrowed)
+        rb->buflib_buffer_in(&buf_ctx, pf_tracks.borrowed);
     pf_tracks.borrowed = 0;
     pf_tracks.used = 0;
     pf_tracks.cur_idx = -1;
+    tracks_locked = false;
     buf_ctx_unlock();
 }
 
@@ -2297,29 +2204,88 @@ static unsigned int mfnv(char *str)
     return hash;
 }
 
+static size_t pfraw_size(const struct pfraw_header *header)
+{
+    if (header->width <= 0 || header->height <= 0 ||
+        (size_t)header->width > aa_cache.buf_sz / sizeof(pix_t) / header->height)
+        return 0;
+
+    return sizeof(pix_t) * header->width * header->height;
+}
+
+static int open_pfraw(const char *filename, struct pfraw_header *header)
+{
+    int fd = rb->open(filename, O_RDONLY);
+    if (fd < 0)
+        return -1;
+
+    if (read2buf(fd, header, sizeof(*header)))
+    {
+        size_t bytes = pfraw_size(header);
+        if (bytes && rb->filesize(fd) == (off_t)(sizeof(*header) + bytes))
+            return fd;
+    }
+    rb->close(fd);
+    return -1;
+}
+
 /**
  Save the given bitmap as filename in the pfraw format
  */
-static bool save_pfraw(char* filename, struct bitmap *bm)
+static bool save_pfraw(const char *filename, const struct bitmap *bm)
 {
-    struct pfraw_header bmph;
-    bmph.width = bm->width;
-    bmph.height = bm->height;
-    int fh = rb->open(filename, O_WRONLY|O_CREAT|O_TRUNC, 0666);
-    if( fh < 0 ) return false;
-    rb->write( fh, &bmph, sizeof( struct pfraw_header ) );
-    rb->write( fh, bm->data , sizeof( pix_t ) * bm->width *  bm->height );
-    rb->close( fh );
-    return true;
+    const char *tmp = CACHE_PREFIX "/cover.tmp";
+    struct pfraw_header header = { bm->width, bm->height };
+    size_t bytes = pfraw_size(&header);
+    if (!bytes)
+        return false;
+
+    int fd = rb->open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0)
+        return false;
+
+    bool ok = rb->write(fd, &header, sizeof(header)) == (ssize_t)sizeof(header) &&
+              rb->write(fd, bm->data, bytes) == (ssize_t)bytes;
+    if (rb->close(fd) == 0 && ok && rb->rename(tmp, filename) == 0)
+        return true;
+
+    rb->remove(tmp);
+    return false;
 }
 
-static bool incremental_albumart_cache(bool verbose)
+static int read_pfraw(char *filename, int prio);
+
+static void refresh_cached_slide(int idx)
+{
+    int i = pf_sldcache.used;
+    if (i < 0)
+        return;
+
+    do
+    {
+        struct slide_cache *slide = &pf_sldcache.cache[i];
+        if (slide->index == idx)
+        {
+            int hid = read_pfraw(aa_cache.pfraw_file, number_of_slides);
+            if (hid > 0 && hid != empty_slide_hid)
+            {
+                if (slide->hid != empty_slide_hid)
+                    rb->buflib_free(&buf_ctx, slide->hid);
+                slide->hid = hid;
+            }
+            return;
+        }
+        i = slide->next;
+    } while (i != pf_sldcache.used);
+}
+
+static void incremental_albumart_cache(bool verbose)
 {
     if (!aa_cache.buf)
-        goto aa_failure;
+        goto done;
 
     if (aa_cache.inspected >= pf_idx.album_ct)
-        return false;
+        return;
 
     /* Prevent idle poweroff */
     rb->reset_poweroff_timer();
@@ -2335,7 +2301,7 @@ static bool incremental_albumart_cache(bool verbose)
     if (idx >= pf_idx.album_ct || idx < 0) { idx = 0; } /* Rollover */
 
 
-    aa_cache.idx++;
+    aa_cache.idx = idx + 1;
     aa_cache.inspected++;
     if (aa_cache.idx >= pf_idx.album_ct) { aa_cache.idx = 0; } /* Rollover */
 
@@ -2346,84 +2312,79 @@ static bool incremental_albumart_cache(bool verbose)
     rb->snprintf(aa_cache.pfraw_file, sizeof(aa_cache.pfraw_file),
                  CACHE_PREFIX "/%x%x.pfraw", hash_album, hash_artist);
 
-    if(pf_cfg.update_albumart && rb->file_exists(aa_cache.pfraw_file)) {
-        aa_cache.slides++;
-        goto aa_success;
+    if (pf_cfg.update_albumart)
+    {
+        struct pfraw_header header;
+        int fd = open_pfraw(aa_cache.pfraw_file, &header);
+        if (fd >= 0)
+        {
+            rb->close(fd);
+            aa_cache.slides++;
+            goto done;
+        }
     }
 
     if (!get_albumart_for_index_from_db(idx, aa_cache.file, sizeof(aa_cache.file)))
-        goto aa_failure; //rb->strcpy(aa_cache.file, EMPTY_SLIDE_BMP);
+        goto done; //rb->strcpy(aa_cache.file, EMPTY_SLIDE_BMP);
 
 
     aa_cache.input_bmp.data = aa_cache.buf;
     aa_cache.input_bmp.width = DISPLAY_WIDTH;
     aa_cache.input_bmp.height = DISPLAY_HEIGHT;
 
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(true);
+#endif
     ret = read_image_file(aa_cache.file, &aa_cache.input_bmp,
                           aa_cache.buf_sz, format, &format_transposed);
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+    rb->cpu_boost(false);
+#endif
     if (ret <= 0) {
         if (verbose) {
             rb->splashf(HZ, "Album art is bad: %s", get_album_name(idx));
         }
 
-        goto aa_failure;
+        goto done;
     }
-    rb->remove(aa_cache.pfraw_file);
 
     if (!save_pfraw(aa_cache.pfraw_file, &aa_cache.input_bmp))
     {
         if (verbose) { rb->splash(HZ, "Could not write bmp"); }
-        goto aa_failure;
+        goto done;
     }
     aa_cache.slides++;
 
-aa_failure:
-    if (verbose)
-    {
-        if (aa_cache.inspected >= pf_idx.album_ct)
-            configfile_save(CONFIG_FILE, config, CONFIG_NUM_ITEMS,
-                            CONFIG_VERSION);
-        return false;
-    }
+    if (!verbose)
+        refresh_cached_slide(idx);
 
-aa_success:
-    if (aa_cache.inspected >= pf_idx.album_ct)
-    {
-        configfile_save(CONFIG_FILE, config, CONFIG_NUM_ITEMS,
-                            CONFIG_VERSION);
-        free_all_slide_prio(0);
-        if (pf_state == pf_idle)
-            rb->queue_post(&thread_q, EV_WAKEUP, 0);
-    }
-
-    if(verbose)/* direct interaction with user */
-        return true;
-
-    return false;
+done:
+    if (!verbose && aa_cache.inspected == pf_idx.album_ct)
+        configfile_save(CONFIG_FILE, config, CONFIG_NUM_ITEMS, CONFIG_VERSION);
 }
 
 /**
  Precomupte the album art images and store them in CACHE_PREFIX.
  Use the "?" bitmap if image is not found.
  */
-static bool create_albumart_cache(void)
+static void create_albumart_cache(void)
 {
     draw_splashscreen(pf_idx.buf, pf_idx.buf_sz);
     draw_progressbar(0, pf_idx.album_ct, STR_STEP_PREPARING_ARTWORK);
     aa_cache.inspected = 0;
+    aa_cache.slides = 0;
+    aa_cache.idx = 0;
     for (int i=0; i < pf_idx.album_ct; i++)
     {
         incremental_albumart_cache(true);
         draw_progressbar(aa_cache.inspected, pf_idx.album_ct, NULL);
         if (rb->button_get(false) > BUTTON_NONE)
-            return true;
+            return;
     }
     if ( aa_cache.slides == 0 ) {
         /* Warn the user that we couldn't find any albumart */
         rb->splash(2*HZ, ID2P(LANG_NO_ALBUMART_FOUND));
-        return false;
     }
-    return true;
 }
 
 /**
@@ -2437,7 +2398,12 @@ static int create_empty_slide(bool force)
     if (!aa_cache.buf)
         return false;
 
-    if ( force || ! rb->file_exists( EMPTY_SLIDE ) )  {
+    struct pfraw_header header;
+    int fd = force ? -1 : open_pfraw(EMPTY_SLIDE, &header);
+    if (fd >= 0)
+        rb->close(fd);
+    else
+    {
         aa_cache.input_bmp.width = DISPLAY_WIDTH;
         aa_cache.input_bmp.height = DISPLAY_HEIGHT;
 #if LCD_DEPTH > 1
@@ -2445,8 +2411,9 @@ static int create_empty_slide(bool force)
 #endif
         aa_cache.input_bmp.data = (char*)aa_cache.buf;
 
-        scaled_read_bmp_file(EMPTY_SLIDE_BMP, &aa_cache.input_bmp,
-                             aa_cache.buf_sz, format, &format_transposed);
+        if (scaled_read_bmp_file(EMPTY_SLIDE_BMP, &aa_cache.input_bmp,
+                                 aa_cache.buf_sz, format, &format_transposed) <= 0)
+            return false;
 
         if (!save_pfraw(EMPTY_SLIDE, &aa_cache.input_bmp))
             return false;
@@ -2460,16 +2427,9 @@ static int create_empty_slide(bool force)
  */
 static void thread(void)
 {
-    /* SSD mode: poll more frequently since disk access is cheap */
-#ifdef HAVE_DISK_STORAGE
-    long sleep_time = (rb->global_settings->storage_mode == 2)
-                      ? HZ : 5 * HZ;
-#else
-    long sleep_time = 5 * HZ;
-#endif
     struct queue_event ev;
     while (1) {
-        rb->queue_wait_w_tmo(&thread_q, &ev, sleep_time);
+        rb->queue_wait(&thread_q, &ev);
         switch (ev.id) {
             case EV_EXIT:
                 return;
@@ -2478,15 +2438,20 @@ static void thread(void)
                 break;
         }
 
-        if(ev.id != SYS_TIMEOUT) {
-            while ( rb->queue_empty(&thread_q) ) {
-                buf_ctx_lock();
-                bool slide_loaded = load_new_slide();
-                buf_ctx_unlock();
-                if (!slide_loaded)
-                    break;
-                rb->yield();
-            }
+        while ( rb->queue_empty(&thread_q) ) {
+            /* An open track list holds this lock, so boost only once owned. */
+            buf_ctx_lock();
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+            rb->cpu_boost(true);
+#endif
+            bool slide_loaded = load_new_slide();
+#ifdef HAVE_ADJUSTABLE_CPU_FREQ
+            rb->cpu_boost(false);
+#endif
+            buf_ctx_unlock();
+            if (!slide_loaded)
+                break;
+            rb->yield();
         }
     }
 }
@@ -2744,16 +2709,15 @@ static void free_all_slide_prio(int prio)
 static int read_pfraw(char* filename, int prio)
 {
     struct pfraw_header bmph;
-    int fh = rb->open(filename, O_RDONLY);
-    if( fh < 0 ) {
+    int fh = open_pfraw(filename, &bmph);
+    if (fh < 0)
+    {
         /* pf_cfg.cache_version = CACHE_UPDATE; -- don't invalidate on missing pfraw */
         return empty_slide_hid;
     }
-    else
-        rb->read(fh, &bmph, sizeof(struct pfraw_header));
 
-    int size =  sizeof(struct dim) +
-                sizeof( pix_t ) * bmph.width * bmph.height;
+    size_t bytes = pfraw_size(&bmph);
+    size_t size = sizeof(struct dim) + bytes;
 
     int hid;
     do {
@@ -2771,8 +2735,13 @@ static int read_pfraw(char* filename, int prio)
     bm->height = bmph.height;
     pix_t *data = (pix_t*)(sizeof(struct dim) + (char *)bm);
 
-    rb->read( fh, data , sizeof( pix_t ) * bm->width * bm->height );
-    rb->close( fh );
+    bool ok = read2buf(fh, data, bytes);
+    rb->close(fh);
+    if (!ok)
+    {
+        rb->buflib_free(&buf_ctx, hid);
+        return empty_slide_hid;
+    }
     return hid;
 }
 
@@ -2784,6 +2753,9 @@ static inline bool load_and_prepare_surface(const int slide_index,
                                             const int cache_index,
                                             const int prio)
 {
+    if ((unsigned)cache_index >= SLIDE_CACHE_SIZE)
+        return false;
+
     char pfraw_file[MAX_PATH];
     unsigned int hash_artist = mfnv(get_album_artist(slide_index));
     unsigned int hash_album = mfnv(get_album_name(slide_index));
@@ -2796,10 +2768,7 @@ static inline bool load_and_prepare_surface(const int slide_index,
         return false;
 
     pf_sldcache.cache[cache_index].hid = hid;
-
-    if ( cache_index < SLIDE_CACHE_SIZE ) {
-        pf_sldcache.cache[cache_index].index = slide_index;
-    }
+    pf_sldcache.cache[cache_index].index = slide_index;
 
     return true;
 }
@@ -2944,7 +2913,7 @@ fail_and_refree:
     }
     return false;
 fatal_fail:
-    free_all_slide_prio(0);
+    free_all_slide_prio(-1);
     initialize_slide_cache();
     return false;
 }
@@ -3327,8 +3296,7 @@ static inline void set_current_slide(const int slide_index)
 static void skip_animation_to_idle_state(void);
 static void return_to_idle_state(void)
 {
-    if (pf_state == pf_show_tracks)
-        free_borrowed_tracks();
+    free_borrowed_tracks();
     if (pf_state == pf_show_tracks ||
         pf_state == pf_cover_in ||
         pf_state == pf_cover_out)
@@ -3423,8 +3391,7 @@ static bool sort_albums(int new_sorting, bool from_settings)
                   sizeof(struct album_data), compare_albums);
 
     /* Empty cache and restart cover loading thread */
-    rb->buflib_init(&buf_ctx, (void *)pf_idx.buf, pf_idx.buf_sz);
-    empty_slide_hid = read_pfraw(EMPTY_SLIDE, 0);
+    free_all_slide_prio(-1);
     initialize_slide_cache();
     create_pf_thread();
 
@@ -3777,12 +3744,9 @@ static void update_scroll_animation(void)
 static void cleanup(void)
 {
     wants_to_quit = true;
-    if (buf_ctx_locked)
-        buf_ctx_unlock();
+    free_borrowed_tracks();
 
-#ifdef HAVE_ADJUSTABLE_CPU_FREQ
-    rb->cpu_boost(false);
-#endif
+    pf_cpu_boost(false);
     end_pf_thread();
 
     /* Turn on backlight timeout (revert to settings) */
@@ -4052,8 +4016,7 @@ static int main_menu(void)
                 else
                     curr_album = center_index;
 
-                if (pf_state == pf_show_tracks)
-                    free_borrowed_tracks();
+                free_borrowed_tracks();
                 if (pf_state == pf_show_tracks ||
                     pf_state == pf_cover_in ||
                     pf_state == pf_cover_out)
@@ -4192,6 +4155,8 @@ static void skip_animation_to_idle_state(void)
 */
 static void reverse_animation(void)
 {
+    if (pf_state == pf_cover_in)
+        free_borrowed_tracks(); /* may have been prefetched */
     pf_state = pf_state == pf_cover_out ? pf_cover_in : pf_cover_out;
     cover_animation_keyframe = KEYFRAME_COUNT - cover_animation_keyframe;
 }
@@ -4333,6 +4298,19 @@ void reset_track_list(void)
 }
 
 static void draw_album_text(void);
+static bool can_prefetch_track_index(void)
+{
+#ifdef HAVE_DISK_STORAGE
+    if (rb->storage_get_ssd_mode())
+        return true;
+#endif
+#ifdef HAVE_TC_RAMCACHE
+    return rb->tagcache_is_in_ram();
+#else
+    return false;
+#endif
+}
+
 static void show_track_list_loading(void)
 {
 #ifdef HAVE_LCD_COLOR
@@ -4367,11 +4345,7 @@ static bool show_track_list(void)
 #endif
     pf_clear_display();
     if ( center_slide.slide_index != pf_tracks.cur_idx ) {
-        if (rb->global_settings->storage_mode != 2
-#ifdef HAVE_TC_RAMCACHE
-            && !rb->tagcache_is_in_ram()
-#endif
-        )
+        if (!can_prefetch_track_index())
             show_track_list_loading();
         create_track_index(center_slide.slide_index);
         if (pf_tracks.count == 0)
@@ -4584,11 +4558,7 @@ static bool track_list_ready(void)
 {
     if (pf_state != pf_show_tracks)
     {
-        if (rb->global_settings->storage_mode != 2
-#ifdef HAVE_TC_RAMCACHE
-            && !rb->tagcache_is_in_ram()
-#endif
-        )
+        if (!can_prefetch_track_index())
             rb->splash(0, ID2P(LANG_WAIT));
         create_track_index(center_slide.slide_index);
         if (pf_tracks.count == 0)
@@ -4738,6 +4708,8 @@ static bool start_playback(bool return_to_WPS)
     {
         if (!pf_current_playlist_insert(PLAYLIST_REPLACE, false, true))
         {
+            if (pf_state != pf_show_tracks)
+                free_borrowed_tracks();
 #ifdef USEGSLIB
             grey_show(true);
 #endif
@@ -4877,9 +4849,7 @@ static bool init(void)
     void * buf;
     size_t buf_size;
 
-#ifdef HAVE_ADJUSTABLE_CPU_FREQ
-    rb->cpu_boost(true); /* revert in cleanup */
-#endif
+    pf_cpu_boost(true);
 
     wants_to_quit = false;
 
@@ -4980,6 +4950,8 @@ static bool init(void)
     /*Scan will trigger when no file is found or the option was activated*/
     if ((pf_cfg.cache_version != CACHE_VERSION)|| (load_album_index() < 0))
     {
+        if (pf_cfg.cache_version == CACHE_VERSION)
+            pf_cfg.update_albumart = true;
         ret = create_album_index();
 
         if (ret == 0)
@@ -5005,24 +4977,21 @@ static bool init(void)
 
     number_of_slides = pf_idx.album_ct;
 
+    ALIGN_BUFFER(pf_idx.buf, pf_idx.buf_sz, sizeof(long));
     size_t aa_min = DISPLAY_WIDTH * DISPLAY_HEIGHT * sizeof(pix_t);
     size_t aa_bufsz = ALIGN_DOWN(MAX(aa_min * 3, pf_idx.buf_sz / 8),
                                  sizeof(long));
-    if (aa_bufsz < aa_min)
+    if (aa_bufsz >= pf_idx.buf_sz || pf_idx.buf_sz - aa_bufsz < aa_min + sizeof(struct dim))
     {
         error_wait("Not enough memory for album art cache");
         return false;
     }
 
-    ALIGN_BUFFER(pf_idx.buf, pf_idx.buf_sz, sizeof(long));
     aa_cache.buf = (char*) pf_idx.buf;
     aa_cache.buf_sz = aa_bufsz;
 
     pf_idx.buf += aa_bufsz;
     pf_idx.buf_sz -= aa_bufsz;
-
-    rb->buflib_init(&buf_ctx, (void *)pf_idx.buf, pf_idx.buf_sz);
-    initialize_slide_cache();
 
     if (!create_empty_slide(pf_cfg.cache_version != CACHE_VERSION))
     {
@@ -5031,15 +5000,15 @@ static bool init(void)
         return false;
     }
 
-    if ((pf_cfg.cache_version != CACHE_VERSION) && !create_albumart_cache())
+    if (pf_cfg.cache_version != CACHE_VERSION)
     {
-        config_save(CACHE_REBUILD, false);
-        error_wait("Could not create album art cache");
+        create_albumart_cache();
+        config_save(CACHE_VERSION, pf_cfg.update_albumart);
     }
 
-    if (pf_cfg.cache_version != CACHE_VERSION)
-        config_save(CACHE_VERSION, pf_cfg.update_albumart);
-
+    rb->buflib_init(&buf_ctx, pf_idx.buf, pf_idx.buf_sz);
+    initialize_slide_cache();
+    empty_slide_hid = -1;
     if ((empty_slide_hid = read_pfraw(EMPTY_SLIDE, 0)) < 0)
     {
         error_wait("Unable to load empty slide image");
@@ -5104,6 +5073,7 @@ static bool prompt_reinit(void)
 #ifdef USEGSLIB
     grey_show(false);
 #endif
+    pf_cpu_boost(false);
     if (rb->gui_syncyesno_run(&prompt, NULL, NULL) == YESNO_YES)
     {
         pf_cfg.update_albumart = true;
@@ -5139,6 +5109,10 @@ static int pictureflow_main(void)
     int fps = 0;
     int fpstxt_y;
     bool instant_update;
+    bool scanning;
+    bool lcd_on = true;
+    bool draw;
+    long last_draw = *rb->current_tick - HZ;
 
     while (true) {
         /* Get input first. The SBS renders during get_custom_action() and
@@ -5150,15 +5124,23 @@ static int pictureflow_main(void)
         instant_update = (pf_state == pf_scrolling ||
                           pf_state == pf_cover_in ||
                           pf_state == pf_cover_out);
+        scanning = (pf_state == pf_idle && aa_cache.buf &&
+                    aa_cache.inspected < pf_idx.album_ct);
 
         if (pf_cfg.show_statusbar)
             rb->skin_render_inhibit_flush(true);
+
+        int timeout = lcd_on ? HZ/16 : HZ/4;
+        if (instant_update)
+            timeout = lcd_on ? 0 : 1;
+        else if (scanning)
+            timeout = 1;
 
         button = rb->get_custom_action(CONTEXT_PLUGIN
 #ifndef USE_CORE_PREVNEXT
             |(pf_state == pf_show_tracks ? 1 : 0)
 #endif
-            ,instant_update ? 0 : HZ/16,
+            ,timeout,
             get_context_map);
 
         if (pf_cfg.show_statusbar)
@@ -5169,7 +5151,19 @@ static int pictureflow_main(void)
         rb->lcd_set_viewport(&pf_vp);
 
         current_update = *rb->current_tick;
-        frames++;
+
+#if defined(HAVE_LCD_ENABLE) || defined(HAVE_LCD_SLEEP)
+        lcd_on = rb->lcd_active();
+#endif
+        pf_cpu_boost(instant_update && lcd_on);
+        /* The scan loops every tick, so cap its redraws at the idle rate. */
+        draw = lcd_on && (!scanning ||
+                          !TIME_BEFORE(current_update, last_draw + HZ/16));
+        if (draw)
+        {
+            last_draw = current_update;
+            frames++;
+        }
 
 #if defined(HAVE_LCD_COLOR) && defined(HAVE_ALBUMART)
         pf_update_dynamic_colors();
@@ -5180,35 +5174,39 @@ static int pictureflow_main(void)
         switch ( pf_state ) {
             case pf_scrolling:
                 update_scroll_animation();
-                render_all_slides();
+                if (draw)
+                    render_all_slides();
                 break;
             case pf_cover_in:
                 update_cover_in_animation();
-                render_all_slides();
+                if (draw)
+                    render_all_slides();
                 if (center_slide.slide_index != pf_tracks.cur_idx
-                    && (rb->global_settings->storage_mode == 2
-#ifdef HAVE_TC_RAMCACHE
-                        || rb->tagcache_is_in_ram()
-#endif
-                    ))
+                    && can_prefetch_track_index())
                 {
                     create_track_index(center_slide.slide_index);
                     if (pf_tracks.count > 0)
                         reset_track_list();
+                    else
+                        free_borrowed_tracks();
                 }
                 break;
             case pf_cover_out:
                 show_tracks_while_browsing = false;
                 update_cover_out_animation();
-                render_all_slides();
+                if (draw)
+                    render_all_slides();
                 break;
             case pf_show_tracks:
-                if (!show_track_list() && !prompt_reinit())
+                /* Input handling needs the index even with the LCD off. */
+                if ((draw || center_slide.slide_index != pf_tracks.cur_idx) &&
+                    !show_track_list() && !prompt_reinit())
                     return PLUGIN_OK;
                 break;
             case pf_idle:
                 show_tracks_while_browsing = false;
-                render_all_slides();
+                if (draw)
+                    render_all_slides();
                 if (aa_cache.inspected < pf_idx.album_ct)
                 {
                     buf_ctx_lock();
@@ -5225,7 +5223,8 @@ static int pictureflow_main(void)
             frames = 0;
         }
         /* Draw FPS or draw percentage of already built album cache */
-        if (pf_cfg.show_fps || aa_cache.inspected < pf_idx.album_ct)
+        if (draw &&
+            (pf_cfg.show_fps || aa_cache.inspected < pf_idx.album_ct))
         {
 #ifdef USEGSLIB
             mylcd_set_foreground(G_BRIGHT(255));
@@ -5248,11 +5247,14 @@ static int pictureflow_main(void)
                 fpstxt_y = 0;
             mylcd_putsxy(0, fpstxt_y, fpstxt);
         }
-        draw_album_text();
+        if (draw)
+        {
+            draw_album_text();
 
-
-        /* Copy offscreen buffer to LCD and give time to other threads */
-        mylcd_update();
+            /* Copy offscreen buffer to LCD */
+            mylcd_update();
+        }
+        /* give time to other threads */
         rb->yield();
 
         switch (button) {
@@ -5293,6 +5295,7 @@ static int pictureflow_main(void)
 #endif
             FOR_NB_SCREENS(i)
                 rb->viewportmanager_theme_enable(i, true, NULL);
+            pf_cpu_boost(false);
             ret = main_menu();
             FOR_NB_SCREENS(i)
                 rb->viewportmanager_theme_undo(i, false);
@@ -5419,6 +5422,7 @@ static int pictureflow_main(void)
 
                 if (context_menu_ready())
                 {
+                    pf_cpu_boost(false);
                     ret = context_menu();
                     context_menu_cleanup();
                     if ( ret != 0 ) return ret;
