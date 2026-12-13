@@ -34,6 +34,7 @@
 #include "ata-defines.h"
 #include "fs_defines.h"
 #include "storage.h"
+#include "backlight.h"
 #include "logf.h"
 
 #define SELECT_DEVICE1  0x10
@@ -104,6 +105,18 @@ static long last_disk_activity = -1;
 static long power_off_tick = 0;
 #endif
 
+#ifndef BOOTLOADER
+#define ATA_SSD_MODE
+#endif
+
+#ifdef ATA_SSD_MODE
+/* SSD idle keeps flash powered until the timeout expires with backlight off. */
+#define ATA_SSD_POWER_OFF_TIMEOUT 10*HZ
+static bool ssd_mode = false;
+static bool ssd_idle = false; /* ATA_SLEEPING without STANDBY having been sent */
+static long ssd_sleep_tick = 0;
+#endif
+
 static uint8_t  multisectors; /* number of supported multisectors */
 
 #ifdef HAVE_ATA_DMA
@@ -138,6 +151,18 @@ static inline bool ata_power_off_timed_out(void)
 }
 
 #include "ata-common.c"
+
+#if defined(ATA_SSD_MODE) && defined(HAVE_ATA_POWER_OFF)
+static inline bool ata_ssd_power_off_due(void)
+{
+    return
+#ifdef HAVE_BACKLIGHT
+           !is_backlight_on(true) &&
+#endif
+           (canflush || ata_disk_can_sleep()) &&
+           TIME_AFTER(current_tick, ssd_sleep_tick + ATA_SSD_POWER_OFF_TIMEOUT);
+}
+#endif
 
 #ifndef ATA_TARGET_POLLING
 static ICODE_ATTR int wait_for_bsy(void)
@@ -182,6 +207,16 @@ static ICODE_ATTR int wait_for_rdy(void)
 static int ata_perform_wakeup(int state)
 {
     logf("ata WAKE %ld", current_tick);
+#ifdef HAVE_ATA_POWER_OFF
+    power_off_tick = 0;
+#endif
+#ifdef ATA_SSD_MODE
+    if (ssd_idle) {
+        ssd_idle = false;
+        if (state == ATA_SLEEPING)
+            return 0;
+    }
+#endif
     if (state > ATA_OFF) {
         if (perform_soft_reset()) {
             return -1;
@@ -223,7 +258,8 @@ static int ata_perform_sleep(void)
     */
     ATA_OUT8(ATA_COMMAND, CMD_STANDBY_IMMEDIATE);
 
-    if (!wait_for_rdy()) {
+    if (!wait_for_rdy() ||
+        (ATA_IN8(ATA_ALT_STATUS) & (STATUS_ERR | STATUS_DF))) {
         DEBUGF("ata_perform_sleep() - CMD failed\n");
         return -2;
     }
@@ -263,7 +299,8 @@ static int ata_perform_flush_cache(void)
 
     ATA_OUT8(ATA_COMMAND, cmd);
 
-    if (!wait_for_rdy()) {
+    if (!wait_for_rdy() ||
+        (ATA_IN8(ATA_ALT_STATUS) & (STATUS_ERR | STATUS_DF))) {
         DEBUGF("ata_perform_flush_cache() - CMD failed\n");
         return -2;
     }
@@ -273,12 +310,10 @@ static int ata_perform_flush_cache(void)
 
 int ata_flush(void)
 {
-    if (ata_state >= ATA_SPINUP) {
-        mutex_lock(&ata_mutex);
-        ata_perform_flush_cache();
-        mutex_unlock(&ata_mutex);
-    }
-    return 0;
+    mutex_lock(&ata_mutex);
+    int rc = ata_state >= ATA_SPINUP ? ata_perform_flush_cache() : 0;
+    mutex_unlock(&ata_mutex);
+    return rc;
 }
 
 static ICODE_ATTR int wait_for_start_of_transfer(void)
@@ -668,12 +703,51 @@ void ata_spindown(int seconds)
 
 void ata_set_storage_mode(int mode)
 {
+#ifdef ATA_SSD_MODE
+    bool new_mode;
+
+    mutex_lock(&ata_mutex);
+    new_mode = mode == 2 || (mode != 1 && ata_disk_isssd());
+
+    if (new_mode != ssd_mode) {
+        ssd_mode = new_mode;
+#ifdef HAVE_ATA_POWER_OFF
+        power_off_tick = 0;
+#endif
+        if (ata_state == ATA_SLEEPING && !ata_perform_wakeup(ata_state)) {
+            ata_state = ATA_ON;
+            keep_ata_active();
+        }
+    }
+    mutex_unlock(&ata_mutex);
+#else
     (void)mode;
+#endif
 }
 
 bool ata_get_ssd_mode(void)
 {
+#ifdef ATA_SSD_MODE
+    return ssd_mode;
+#else
     return false;
+#endif
+}
+
+void ata_prepare_shutdown(void)
+{
+#ifdef ATA_SSD_MODE
+    mutex_lock(&ata_mutex);
+    if (ssd_mode && ata_disk_can_sleep()) {
+        /* An active device now takes the regular flush and STANDBY path. */
+        ssd_mode = false;
+        if (ssd_idle && ata_state == ATA_SLEEPING) {
+            ata_perform_sleep();
+            ssd_idle = false;
+        }
+    }
+    mutex_unlock(&ata_mutex);
+#endif
 }
 
 bool ata_disk_is_active(void)
@@ -687,6 +761,24 @@ void ata_sleepnow(void)
         logf("ata SLEEPNOW %ld", current_tick);
         mutex_lock(&ata_mutex);
         if (ata_state == ATA_ON) {
+#ifdef HAVE_ATA_POWER_OFF
+            power_off_tick = 0;
+#endif
+#ifdef ATA_SSD_MODE
+            if (ssd_mode) {
+                if (!ata_perform_flush_cache()) {
+                    /* SD adapters may ack the flush before the card has
+                       finished programming, and shutdown cuts power soon
+                       after this returns. */
+                    if (!ata_disk_can_sleep())
+                        sleep(HZ/4);
+                    ata_state = ATA_SLEEPING;
+                    ssd_idle = true;
+                    ssd_sleep_tick = current_tick;
+                }
+            }
+            else
+#endif
             if (!ata_perform_flush_cache() && !ata_perform_sleep()) {
                 ata_state = ATA_SLEEPING;
 #ifdef HAVE_ATA_POWER_OFF
@@ -1026,6 +1118,12 @@ static int set_features(void)
     }
 
     for (i=0; i < (int)(sizeof(features)/sizeof(features[0])); i++) {
+#ifdef ATA_SSD_MODE
+        /* APM and AAM only make sense for spinning disks */
+        if (ssd_mode && (features[i].subcommand == 0x05 ||
+                         features[i].subcommand == 0x42))
+            continue;
+#endif
         if (identify_info[features[i].id_word] & BIT_N(features[i].id_bit)) {
             ATA_OUT8(ATA_FEATURE, features[i].subcommand);
             ATA_OUT8(ATA_NSECTOR, features[i].parameter);
@@ -1137,6 +1235,11 @@ int STORAGE_INIT_ATTR ata_init(void)
             rc = -40 + rc;
             goto error;
         }
+
+#ifdef ATA_SSD_MODE
+        /* Auto-detect until the settings are applied */
+        ssd_mode = ata_disk_isssd();
+#endif
 
         multisectors = identify_info[47] & 0xff;
         if (!multisectors && (identify_info[59] & 0x100) == 0x100)
@@ -1252,11 +1355,34 @@ int ata_event(long id, intptr_t data)
         if (ata_state != ATA_ON || !ata_sleep_timed_out()) {
 #ifdef HAVE_ATA_POWER_OFF
             if (ata_state == ATA_SLEEPING && ata_power_off_timed_out()) {
-                power_off_tick = 0;
                 mutex_lock(&ata_mutex);
-                logf("ata OFF %ld", current_tick);
-                ide_power_enable(false);
-                ata_state = ATA_OFF;
+                if (ata_state == ATA_SLEEPING &&
+#ifdef ATA_SSD_MODE
+                    !ssd_idle &&
+#endif
+                    ata_power_off_timed_out()) {
+                    logf("ata OFF %ld", current_tick);
+                    ide_power_enable(false);
+                    power_off_tick = 0;
+                    ata_state = ATA_OFF;
+                }
+                mutex_unlock(&ata_mutex);
+            }
+#endif
+#if defined(ATA_SSD_MODE) && defined(HAVE_ATA_POWER_OFF)
+            if (ssd_idle && ata_ssd_power_off_due()) {
+                mutex_lock(&ata_mutex);
+                if (ssd_idle && ata_state == ATA_SLEEPING &&
+                    ata_ssd_power_off_due()) {
+                    logf("ata SSD OFF %ld", current_tick);
+                    rc = ata_perform_sleep();
+                    /* Failed standby needs a reset before the next transfer. */
+                    ssd_idle = false;
+                    if (!rc) {
+                        ide_power_enable(false);
+                        ata_state = ATA_OFF;
+                    }
+                }
                 mutex_unlock(&ata_mutex);
             }
 #endif
@@ -1268,7 +1394,24 @@ int ata_event(long id, intptr_t data)
     }
     else if (id == Q_STORAGE_SLEEP) {
         last_disk_activity = current_tick - sleep_timeout + HZ / 5;
+#ifdef ATA_SSD_MODE
+        /* Posted on backlight-off, which restarts the power-off delay */
+        ssd_sleep_tick = current_tick;
+#endif
     }
+#ifdef ATA_SSD_MODE
+    else if (id == Q_STORAGE_PRE_WAKE) {
+        /* Posted on backlight-on, so storage is ready before the UI asks */
+        if (ssd_mode && ata_state < ATA_ON) {
+            mutex_lock(&ata_mutex);
+            if (ata_state < ATA_ON && !ata_perform_wakeup(ata_state)) {
+                ata_state = ATA_ON;
+                keep_ata_active();
+            }
+            mutex_unlock(&ata_mutex);
+        }
+    }
+#endif
 #ifndef USB_NONE
     else if (id == SYS_USB_CONNECTED) {
         logf("deq USB %ld", current_tick);

@@ -246,7 +246,7 @@ int battery_current(void)
     /* While charging we must report the charging current. */
     if (charging_state()) {
         current = CURRENT_MAX_CHG - current;
-        current = MIN(current, 1);
+        current = MAX(current, 1);
     }
 #endif
 
@@ -596,6 +596,13 @@ static inline void charging_algorithm_step(void)
     {
     case CHARGER_PLUGGED:
     case CHARGER:
+#ifndef IPOD_6G
+        /* ipod6g already gates its charger state on the !CHRG pin */
+        if (!charging_state()) {
+            charge_state = DISCHARGING;
+            break;
+        }
+#endif
         charge_state = CHARGING;
         break;
     case CHARGER_UNPLUGGED:
@@ -1036,6 +1043,9 @@ void shutdown_hw(enum shutdown_type sd_type)
         storage_flush();
 #endif
 
+#if (CONFIG_STORAGE & STORAGE_ATA) && (CONFIG_PLATFORM & PLATFORM_NATIVE)
+        ata_prepare_shutdown();
+#endif
         if (storage_disk_is_active())
             storage_spindown(1);
     }
