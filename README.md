@@ -16,7 +16,7 @@
 
 Rockpod is a [Rockbox](https://www.rockbox.org) fork for iPod Classic (6th/7th gen, 2007–2014) and iPod Video (5th/5.5th gen, 2005–2006). It adds MFi digital audio output, a rewritten Cover Flow, dynamic album art colors, and SSD-aware power management.
 
-Rockpod supports both HDD and iFlash-modded units. Both iPod models share the same 320x240 display and get the same UI features — Cover Flow, dynamic colors, themes, and rendering improvements. Hardware-specific features like SSD power management and MFi digital audio are iPod Classic only for now. It's a drop-in replacement for the official Rockbox firmware, with no reformatting or data loss.
+Rockpod supports both HDD and iFlash-modded units. Both iPod models share the same 320x240 display and get the same UI features — Cover Flow, dynamic colors, themes, and rendering improvements. Both models support SSD power management. MFi digital audio is exclusive to iPod Classic. It's a drop-in replacement for the official Rockbox firmware, with no reformatting or data loss.
 
 ---
 
@@ -139,7 +139,7 @@ The UI automatically extracts dominant and accent colors from the currently play
 ---
 
 ### Storage Mode
-> Supported on iPod Classic 6G/7G
+> Supported on iPod Classic 6G/7G and iPod Video 5G/5.5G
 
 Rockpod works with both stock HDDs and iFlash SSD mods. HDD behavior is unchanged from stock Rockbox. When an SSD is detected, Rockpod switches to a lighter sleep strategy — faster wake times, lower idle power draw, and no unnecessary spin-up delays.
 
@@ -149,14 +149,15 @@ Rockpod works with both stock HDDs and iFlash SSD mods. HDD behavior is unchange
 | Auto-detect, or manually select HDD / SSD            |
 
 - **Auto-detection** via ATA IDENTIFY heuristics (rotation rate, form factor, TRIM support, CFA compliance)
-- **Two-phase idle sleep** — clock-gate after 7 seconds (near-instant wake), then cut AUTOLDO after 30 seconds with backlight off
-- **Instant wake from clock-gate** — no bus reset, no re-identify (<5 ms)
-- **Pre-wake on backlight** — storage wakes when the screen turns on, ready before you navigate
+- **Classic idle sleep** — clock-gate after 7 seconds (near-instant wake), then cut AUTOLDO after 30 seconds with backlight off
+- **Classic wake from clock-gate** — no bus reset, no re-identify (<5 ms)
+- **Video idle sleep** — Flash stays powered during short pauses. After 10 seconds of idle time with the backlight off, the driver can cut power if the adapter supports cache flush or standby.
+- **Pre-wake on backlight** — Turning the backlight on requests one storage wake-up.
 - **HDD features bypassed** — APM and AAM skipped for SSDs
 - **Plugin splash skipped** — no "Loading..." screen when load times are negligible
 
 <details>
-<summary><strong>Under the hood: sleep states</strong></summary>
+<summary><strong>Under the hood: Classic sleep states</strong></summary>
 
 | State           | What happens                                  | Wake time |
 | --------------- | --------------------------------------------- | --------- |
@@ -166,7 +167,9 @@ Rockpod works with both stock HDDs and iFlash SSD mods. HDD behavior is unchange
 
 Stock HDD behavior: full power-down + re-init at ~530 ms.
 
-Key file: `firmware/target/arm/s5l8702/ipod6g/storage_ata-6g.c`
+Classic driver: `firmware/target/arm/s5l8702/ipod6g/storage_ata-6g.c`
+
+Video driver: `firmware/drivers/ata.c`
 
 </details>
 
@@ -235,7 +238,7 @@ The repo includes third-party themes under `themes/`:
 | **Dynamic Colors**        | Yes                   | Yes                  |
 | **UI improvements**       | Yes                   | Yes                  |
 | **Themes**                | Yes (320x240)         | Yes (320x240)        |
-| **SSD power management**  | Yes                   | No                   |
+| **SSD power management**  | Yes                   | Yes                  |
 | **Advanced power mgmt**   | Yes                   | No                   |
 
 ## At a Glance

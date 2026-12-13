@@ -480,6 +480,8 @@ static void backlight_setup_fade_down(void)
 }
 #endif /* CONFIG_BACKLIGHT_FADING */
 
+static bool backlight_was_on;
+
 static inline void do_backlight_off(void)
 {
     backlight_timer = 0;
@@ -495,12 +497,13 @@ static inline void do_backlight_off(void)
 #endif
     /* Accelerate SSD sleep when backlight turns off — the deep sleep
      * timer in the storage driver uses backlight state as a gate. */
-    if (storage_get_ssd_mode())
+    if (backlight_was_on && storage_get_ssd_mode())
         storage_sleep();
+    backlight_was_on = false;
 }
 
 /* Update state of backlight according to timeout setting */
-static void backlight_update_state(void)
+static void backlight_update_state(bool wake_storage)
 {
 
     int timeout = backlight_get_current_timeout();
@@ -523,6 +526,9 @@ static void backlight_update_state(void)
     else
     {
         backlight_timer = timeout;
+        if (wake_storage && !backlight_was_on && storage_get_ssd_mode())
+            storage_post_event(Q_STORAGE_PRE_WAKE, 0);
+        backlight_was_on = true;
 
 #ifdef HAVE_LCD_SLEEP
         backlight_lcd_sleep_countdown(false); /* wake up lcd */
@@ -638,7 +644,7 @@ void backlight_thread(void)
 
             case BACKLIGHT_TMO_CHANGED:
             case BACKLIGHT_ON:
-                backlight_update_state();
+                backlight_update_state(ev.id == BACKLIGHT_ON);
                 break;
 
             case BACKLIGHT_OFF:
@@ -692,7 +698,7 @@ void backlight_thread(void)
             case SYS_CHARGER_CONNECTED:
             case SYS_CHARGER_DISCONNECTED:
 #endif
-                backlight_update_state();
+                backlight_update_state(false);
 #ifdef HAVE_REMOTE_LCD
                 remote_backlight_update_state();
 #endif
@@ -824,11 +830,6 @@ void backlight_on(void)
 {
     if(!ignore_backlight_on)
     {
-        /* Pre-wake SSD from ISR context so the storage thread
-         * starts power-up before the UI thread processes the
-         * button event that triggered this. */
-        if (storage_get_ssd_mode())
-            storage_post_event(Q_STORAGE_PRE_WAKE, 0);
         queue_remove_from_head(&backlight_queue, BACKLIGHT_ON);
         queue_post(&backlight_queue, BACKLIGHT_ON, 0);
     }
@@ -899,8 +900,6 @@ void backlight_hold_changed(bool hold_button)
     if (!hold_button || (backlight_on_button_hold > 0))
     {
         /* if unlocked or override in effect */
-        if (storage_get_ssd_mode())
-            storage_post_event(Q_STORAGE_PRE_WAKE, 0);
         queue_remove_from_head(&backlight_queue, BACKLIGHT_ON);
         queue_post(&backlight_queue, BACKLIGHT_ON, 0);
     }
