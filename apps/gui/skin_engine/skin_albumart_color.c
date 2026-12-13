@@ -355,6 +355,11 @@ static void extract_colors(const struct bitmap *bmp)
         accent = LCD_RGBPACK(acc_r, acc_g, acc_b);
     }
 
+    /* Same colors as now (e.g. next track of an album): nothing to fade */
+    if (cache.valid && !cache.fading_out &&
+        accent == cache.accent && dominant == cache.dominant)
+        return;
+
     start_fade(accent, dominant, false);
 }
 
