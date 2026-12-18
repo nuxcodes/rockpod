@@ -1462,6 +1462,35 @@ static int assign_album_year(void)
     return SUCCESS;
 }
 
+/* Return the artist_index position whose seek is 'seek', or -1.
+   Starts at *hint (the last match) since results come mostly in order. */
+static int find_artist(long seek, int *hint)
+{
+    int n = pf_idx.artist_ct;
+    for (int k = 0; k < n; k++)
+    {
+        int i = (*hint + k) % n;
+        if (pf_idx.artist_index[i].seek == seek)
+        {
+            *hint = i;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* True if album 'j' or an entry added for it from 'first_added' on
+   already has this album artist */
+static bool album_has_artist(int j, int first_added, long artist_seek)
+{
+    if (pf_idx.album_index[j].artist_seek == artist_seek)
+        return true;
+    for (int k = first_added; k < pf_idx.album_ct; k++)
+        if (pf_idx.album_index[k].artist_seek == artist_seek)
+            return true;
+    return false;
+}
+
 /**
   Create an index of all artists and albums from the database.
   Also store the artists and album names so we can access them later.
@@ -1475,7 +1504,7 @@ static int create_album_index(void)
 
     struct album_data* tmp_album;
 
-    int i, j, last, final, retry, res;
+    int i, j, hint = 0, res;
 
     draw_splashscreen(buf, buf_size);
     ALIGN_BUFFER(buf, buf_size, sizeof(long));
@@ -1518,15 +1547,19 @@ static int create_album_index(void)
     /* move buf ptr to end of album_index */
     buf = pf_idx.album_index + pf_idx.album_ct;
 
-    /* Assign indices */
+    /* Assign indices: one slide per album name + album artist, so albums
+     * that share a name (e.g. two artists' "Greatest Hits") stay apart.
+     * Slides for further album artists are appended after the index;
+     * they already have an artist_seek, so this loop skips them. */
+    int album_names_ct = pf_idx.album_ct;
     draw_splashscreen(buf, buf_size);
-    draw_progressbar(0, pf_idx.album_ct, STR_STEP_ASSIGNING_ALBUMS);
-    for (j = 0; j < pf_idx.album_ct; j++)
+    draw_progressbar(0, album_names_ct, STR_STEP_ASSIGNING_ALBUMS);
+    for (j = 0; j < album_names_ct; j++)
     {
         /* Prevent idle poweroff */
         rb->reset_poweroff_timer();
 
-        if (progress_cancel(j, pf_idx.album_ct, STR_STEP_ASSIGNING_ALBUMS))
+        if (progress_cancel(j, album_names_ct, STR_STEP_ASSIGNING_ALBUMS))
             return ERROR_USER_ABORT;
 
         if (pf_idx.album_index[j].artist_seek >= 0) { continue; }
@@ -1534,34 +1567,30 @@ static int create_album_index(void)
         rb->tagcache_search(&tcs, tag_albumartist);
         rb->tagcache_search_add_filter(&tcs, tag_album, pf_idx.album_index[j].seek);
 
-        last = 0;
-        final = pf_idx.artist_ct;
-        retry = 0;
-        if (rb->tagcache_get_next(&tcs, tcs_buf, tcs_bufsz))
+        int first_added = pf_idx.album_ct;
+        /* one result per track: skip album artists this album already has */
+        while (rb->tagcache_get_next(&tcs, tcs_buf, tcs_bufsz))
         {
+            if (album_has_artist(j, first_added, tcs.result_seek))
+                continue;
 
-retry_artist_lookup:
-            retry++;
-            for (i = last; i < final; i++)
+            i = find_artist(tcs.result_seek, &hint);
+            if (i < 0)
+                continue;
+
+            struct album_data *a = &pf_idx.album_index[j];
+            if (a->artist_seek >= 0)
             {
-                if (tcs.result_seek == pf_idx.artist_index[i].seek)
-                {
-                    int idx = pf_idx.artist_index[i].name_idx;
-                    pf_idx.album_index[j].artist_idx = idx;
-                    pf_idx.album_index[j].artist_seek = tcs.result_seek;
-                    last = i; /* last match, start here next loop */
-                    final = pf_idx.artist_ct;
-                    retry = 0;
-                    break;
-                }
+                /* another album artist: add a slide for it */
+                if (buf_size < sizeof(struct album_data))
+                    break; /* out of memory: keep the slides we have */
+                a = &pf_idx.album_index[pf_idx.album_ct++];
+                *a = pf_idx.album_index[j];
+                buf = a + 1;
+                buf_size -= sizeof(struct album_data);
             }
-            if (retry > 0 && retry < 2)
-            {
-                /* no match start back at beginning */
-                final = last;
-                last = 0;
-                goto retry_artist_lookup;
-            }
+            a->artist_idx = pf_idx.artist_index[i].name_idx;
+            a->artist_seek = tcs.result_seek;
         }
         rb->tagcache_search_finish(&tcs);
     }
